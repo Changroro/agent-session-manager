@@ -93,8 +93,6 @@ def _parse_session_file(path: Path) -> list[ArtifactInfo]:
                         tool_id = block.get("id")
                         if not isinstance(tool_id, str) or not tool_id:
                             raise ArtifactError(f"Artifact tool use has no id: {path}")
-                        if tool_id in pending:
-                            raise ArtifactError(f"duplicate Artifact tool id: {tool_id}")
                         tool_input = block.get("input")
                         if not isinstance(tool_input, dict):
                             raise ArtifactError(f"invalid Artifact input: {path}")

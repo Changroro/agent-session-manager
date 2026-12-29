@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +31,7 @@ from asm.utils import (
     SUMMARY_MAX_CHARS,
     TOP_PROJECT_LIMIT,
     ZST_SUFFIX,
+    keep_mtime,
     open_text,
     strict_child,
     validate_identifier,
@@ -44,6 +46,7 @@ class CodexDataError(RuntimeError):
 # Label for sessions whose rollout carries no model id anywhere; kept visible in
 # model tables instead of silently assuming a model. Priced at the default GPT tier.
 UNKNOWN_MODEL = "(unknown)"
+USAGE_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens")
 
 
 def is_available() -> bool:
@@ -57,6 +60,26 @@ def rollout_key(path: str | Path) -> str:
     after Codex compresses the file to ``<name>.zst``.
     """
     return str(path).removesuffix(ZST_SUFFIX)
+
+
+def archived_rollouts() -> list[Path]:
+    """Rollouts Codex archived (``archived_sessions/``): priced, but not listed."""
+    root = CODEX_SESSIONS_DIR.resolve().parent / "archived_sessions"
+    if not root.is_dir():
+        return []
+    return [
+        f for f in root.glob("rollout-*.jsonl*")
+        if f.name.endswith((".jsonl", ".jsonl" + ZST_SUFFIX)) and not f.is_symlink()
+    ]
+
+
+def ledger_key(path: Path) -> str:
+    """:func:`rollout_key`, with an archived rollout mapped back to the dated
+    path it had, so archiving a session does not count it twice."""
+    if path.parent.name != "archived_sessions":
+        return rollout_key(path)
+    year, month, day = path.name[8:18].split("-")  # rollout-YYYY-MM-DDT...
+    return rollout_key(path.parent.parent / "sessions" / year / month / day / path.name)
 
 
 def rollout_on_disk(path: str | Path) -> Path | None:
@@ -108,8 +131,8 @@ def _rollout_files(limit: int | None = None) -> list[Path]:
         files = _glob_rollouts()
     except (PermissionError, OSError) as exc:
         raise CodexDataError(f"cannot read {CODEX_SESSIONS_DIR}: {exc}") from exc
-    root = CODEX_SESSIONS_DIR.resolve()
-    unsafe = [f for f in files if f.is_symlink() or not f.resolve().is_relative_to(root)]
+    # rglob does not descend into symlinked dirs, so only the file itself can lead outside.
+    unsafe = [f for f in files if f.is_symlink()]
     if unsafe:
         raise CodexDataError(f"refusing rollout outside active Codex home: {unsafe[0]}")
     files.sort(key=lambda f: _safe_mtime(f), reverse=True)
@@ -141,20 +164,16 @@ def refresh() -> None:
     _scan_cache.clear()
 
 
-def _scanned_sessions() -> list[dict]:
+def _scanned_sessions(progress=None) -> list[dict]:
     """All Codex sessions from the usage ledger (incremental scan first)."""
     cached = _scan_cache.get("all")
     if cached is not None:
         return cached
     from asm.services import ledger
-    ledger.update_codex()
-    root = CODEX_SESSIONS_DIR.resolve()
-    sessions = [
-        record
-        for record in ledger.codex_records()
-        if not Path(record["path"]).is_symlink()
-        and Path(record["path"]).resolve().is_relative_to(root)
-    ]
+    ledger.update_codex(progress)
+    root = os.path.join(CODEX_SESSIONS_DIR.resolve(), "")
+    # update_codex() keys rows by resolved path and rejects symlinked rollouts.
+    sessions = [record for record in ledger.codex_records() if record["path"].startswith(root)]
     _scan_cache["all"] = sessions
     return sessions
 
@@ -168,6 +187,12 @@ def _scan_session(f: Path) -> dict | None:
     meta = None
     first_prompt = ""
     last_usage: dict | None = None
+    # Totals already used up when this thread began. A resumed or forked thread
+    # starts from its parent's running total, which the parent's own row holds.
+    base: dict | None = None
+    written_at = None  # copied history carries the timestamp of the copy itself
+    counted: dict = {}
+    by_model: dict[str, dict] = {}
     model = ""
     try:
         with open_text(f) as fh:
@@ -175,6 +200,8 @@ def _scan_session(f: Path) -> dict | None:
                 try:
                     obj = json.loads(line)
                 except (json.JSONDecodeError, UnicodeError) as exc:
+                    if not line.endswith("\n"):
+                        break  # the agent is still writing this line
                     raise CodexDataError(f"malformed rollout: {f}") from exc
                 if not isinstance(obj, dict):
                     raise CodexDataError(f"unexpected rollout record: {f}")
@@ -189,6 +216,7 @@ def _scan_session(f: Path) -> dict | None:
                     # after their own; the first one is this thread.
                     if meta is None:
                         meta = payload
+                        written_at = obj.get("timestamp")
                         model = payload.get("model", "") or model
                 elif typ == "turn_context":
                     if not isinstance(payload.get("model", ""), str):
@@ -204,7 +232,21 @@ def _scan_session(f: Path) -> dict | None:
                     if usage:
                         if not isinstance(usage, dict):
                             raise CodexDataError(f"unexpected token usage: {f}")
+                        _check_usage(usage, f)
                         last_usage = usage
+                        last_turn = info.get("last_token_usage") or {}
+                        if base is None:
+                            base = counted = {
+                                k: max(usage.get(k, 0) - last_turn.get(k, 0), 0) if last_turn else 0
+                                for k in USAGE_FIELDS
+                            }
+                        if meta and meta.get("forked_from_id") and obj.get("timestamp") == written_at:
+                            base = counted = {k: usage.get(k, 0) for k in USAGE_FIELDS}
+                            by_model.clear()
+                        part = by_model.setdefault(model, dict.fromkeys(USAGE_FIELDS, 0))
+                        for k in USAGE_FIELDS:
+                            part[k] += max(usage.get(k, 0) - counted.get(k, 0), 0)
+                        counted = {k: usage.get(k, 0) for k in USAGE_FIELDS}
                     if not model:
                         model = info.get("model", "") or model
                 elif not first_prompt and typ == "response_item" and payload.get("type") == "message" \
@@ -219,11 +261,8 @@ def _scan_session(f: Path) -> dict | None:
     git = meta.get("git") or {}
     if not isinstance(git, dict):
         raise CodexDataError(f"unexpected git metadata: {f}")
-    if last_usage is not None and any(
-        not isinstance(last_usage.get(key, 0), (int, float)) or last_usage.get(key, 0) < 0
-        for key in ("input_tokens", "cached_input_tokens", "output_tokens", "total_tokens")
-    ):
-        raise CodexDataError(f"unexpected token usage: {f}")
+    if last_usage is not None:
+        last_usage = {k: max(last_usage.get(k, 0) - (base or {}).get(k, 0), 0) for k in USAGE_FIELDS}
     if not isinstance(meta.get("id", f.stem), str) or not isinstance(meta.get("timestamp", ""), str):
         raise CodexDataError(f"unexpected session metadata: {f}")
     size = _zst_content_size(f) if f.name.endswith(ZST_SUFFIX) else None
@@ -235,10 +274,19 @@ def _scan_session(f: Path) -> dict | None:
         "git_branch": git.get("branch", "") if isinstance(git, dict) else "",
         "started": meta.get("timestamp", ""),
         "usage": last_usage or {},
+        "usage_by_model": by_model,
         "path": str(f),
         "size": _safe_size(f) if size is None else size,
         "mtime": _safe_mtime(f),
     }
+
+
+def _check_usage(usage: dict, f: Path) -> None:
+    if any(
+        not isinstance(usage.get(key, 0), (int, float)) or usage.get(key, 0) < 0
+        for key in (*USAGE_FIELDS, "total_tokens")
+    ):
+        raise CodexDataError(f"unexpected token usage: {f}")
 
 
 def _safe_size(f: Path) -> int:
@@ -314,7 +362,11 @@ def get_sessions_by_paths(paths) -> list[SessionDetail]:
         if f.is_symlink():
             raise CodexDataError(f"Refusing to read rollout symlink: {f}")
         strict_child(f, root)
-        info = _scan_session(f)
+        try:
+            info = _scan_session(f)
+        except CodexDataError as exc:
+            logger.warning("Skipping unreadable session %s: %s", f, exc)
+            continue
         if info is not None:
             result.append(_detail_from_info(info))
     result.sort(key=lambda s: s.last_modified, reverse=True)
@@ -355,6 +407,8 @@ def get_session_messages(session_id: str, project_dir: str | None = None, limit:
                 try:
                     obj = json.loads(line)
                 except (json.JSONDecodeError, UnicodeError) as exc:
+                    if not line.endswith("\n"):
+                        break  # the agent is still writing this line
                     raise CodexDataError(f"malformed rollout: {path}") from exc
                 if not isinstance(obj, dict):
                     raise CodexDataError(f"unexpected rollout record: {path}")
@@ -391,8 +445,16 @@ def _extract_message_text(content) -> str:
 
 def _find_rollout(session_id: str) -> Path | None:
     validate_identifier(session_id, "session id")
-    for f in _rollout_files():
+    if not CODEX_SESSIONS_DIR.exists():
+        return None
+    try:
+        found = sorted(CODEX_SESSIONS_DIR.resolve().rglob(f"rollout-*-{session_id}.jsonl*"))
+    except OSError as exc:
+        raise CodexDataError(f"cannot read {CODEX_SESSIONS_DIR}: {exc}") from exc
+    for f in found:  # sorted: the plain file comes before its .zst
         if rollout_key(f.name).endswith(f"-{session_id}.jsonl"):
+            if f.is_symlink():
+                raise CodexDataError(f"Refusing to read rollout symlink: {f}")
             return f
     return None
 
@@ -538,7 +600,6 @@ def _replace_value(obj, old: str, new: str) -> None:
 
 def _relocate(rollout_path: str, new_cwd: str, copy: bool) -> str | None:
     """Shared move/copy: returns the session id in the new location, None on failure/no-op."""
-    import os
     import sqlite3
     import uuid
 
@@ -546,7 +607,7 @@ def _relocate(rollout_path: str, new_cwd: str, copy: bool) -> str | None:
     from asm.services.recovery import create_recovery_snapshot
 
     p = rollout_on_disk(rollout_path)
-    new_cwd = os.path.normpath(new_cwd)
+    new_cwd = os.path.abspath(os.path.expanduser(new_cwd))
     if p is None:
         return None
     key = Path(rollout_key(p))
@@ -635,13 +696,15 @@ def _relocate(rollout_path: str, new_cwd: str, copy: bool) -> str | None:
         else:
             if not create_recovery_snapshot(p, "codex-session"):
                 raise CodexDataError(f"recovery snapshot failed: {p}")
+            before = p.stat()
             _atomic_write_text(p, text)
+            keep_mtime(p, before)
         for conn in conns:
             if conn.in_transaction:
                 conn.execute("COMMIT")
         refresh()
         return new_id
-    except (OSError, CodexDataError, sqlite3.Error, ZstdError) as exc:
+    except (OSError, ValueError, CodexDataError, sqlite3.Error, ZstdError) as exc:
         from asm.services.live import LiveSessionError
 
         logger.warning("Codex session %s failed for %s: %s", "copy" if copy else "move", rollout_path, exc)
@@ -706,9 +769,12 @@ def begin_thread_removal(session_id: str, rollout_path: Path):
             if not any(table == "threads" for table, _col in refs):
                 continue
             conn.execute("BEGIN IMMEDIATE")
-            ids = {session_id} | {
-                r[0] for r in conn.execute("SELECT id FROM threads WHERE rollout_path = ?", (str(rollout_path),))
-            }
+            ids = {session_id}
+            own = conn.execute("SELECT rollout_path FROM threads WHERE id = ?", (session_id,)).fetchone()
+            if own is None or own[0] != str(rollout_path):  # rollout_path has no index: a full table scan
+                ids |= {
+                    r[0] for r in conn.execute("SELECT id FROM threads WHERE rollout_path = ?", (str(rollout_path),))
+                }
             marks = ",".join("?" * len(ids))
             rows: dict[str, list[dict]] = {}
             for table, col in refs:
@@ -769,9 +835,25 @@ def restore_thread_rows(saved: dict) -> None:
             conn.close()
 
 
+def sync_thread_cwd(rollout: Path) -> None:
+    """Point the Codex index at the ``cwd`` a restored rollout records."""
+    import sqlite3
+
+    info = _scan_session(rollout)
+    if info is None:
+        return
+    for db in _state_dbs():
+        conn = sqlite3.connect(db, timeout=5)
+        try:
+            with conn:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='threads'").fetchone():
+                    conn.execute("UPDATE threads SET cwd = ? WHERE id = ?", (info["cwd"], info["id"]))
+        finally:
+            conn.close()
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     """Write via a same-dir temp file + os.replace so a crash can't truncate."""
-    import os
     import tempfile
 
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
@@ -785,7 +867,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(text)
         os.replace(tmp, path)
-    except OSError:
+    except (OSError, ValueError):
         try:
             os.unlink(tmp)
         except OSError:

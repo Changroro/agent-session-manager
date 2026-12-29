@@ -2,24 +2,24 @@
 
 from __future__ import annotations
 
-import json
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 from textual.app import ComposeResult
-from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import DataTable, DirectoryTree, Static, Tree
 
 from asm.models import PROJECTS_DIR, encode_path
 from asm.screens.confirm import ConfirmScreen
 from asm.i18n import t
 from rich.markup import escape
-from asm.services.claude_data import get_session_messages
+from asm.services.claude_data import get_project_sessions, get_session_messages
 from asm.services.migrate import get_available_projects, migrate_sessions
 from asm.widgets.action_bar import ActionBar
+from asm.widgets.pane import Pane
 
 
-class MigratePane(Container):
+class MigratePane(Pane):
     """Session migration with two-panel project selection and session picking."""
 
     CSS = """
@@ -197,7 +197,7 @@ class MigratePane(Container):
                 encoded, hint, sessions = children["__leaf__"]
                 name = PurePosixPath(hint).name or hint
                 session_str = f"  [dim]{sessions} sessions[/]" if sessions > 0 else "  [dim]empty[/]"
-                label = f"\U0001f4c2 {name}{session_str}"
+                label = f"\U0001f4c2 {escape(name)}{session_str}"
                 if child_dirs:
                     node = parent.add(label, data=("project", hint, encoded), expand=False)
                     self._render_nodes(node, child_dirs, new_path)
@@ -222,7 +222,7 @@ class MigratePane(Container):
                 if is_collapsed_leaf:
                     encoded, hint, sessions = collapsed_children["__leaf__"]
                     session_str = f"  [dim]{sessions} sessions[/]" if sessions > 0 else "  [dim]empty[/]"
-                    label = f"\U0001f4c2 {collapsed}{session_str}"
+                    label = f"\U0001f4c2 {escape(collapsed)}{session_str}"
                     if collapsed_child_dirs:
                         node = parent.add(label, data=("project", hint, encoded), expand=False)
                         self._render_nodes(node, collapsed_child_dirs, f"{current_path}/{collapsed}")
@@ -231,7 +231,7 @@ class MigratePane(Container):
                 elif collapsed_child_dirs:
                     count = self._count_leaves(collapsed_children)
                     group = parent.add(
-                        f"\U0001f4c1 [bold]{collapsed}/[/]  ({count})",
+                        f"\U0001f4c1 [bold]{escape(collapsed)}/[/]  ({count})",
                         data=("group", None, None),
                         expand=False,
                     )
@@ -239,7 +239,7 @@ class MigratePane(Container):
             else:
                 count = self._count_leaves(children)
                 group = parent.add(
-                    f"\U0001f4c1 [bold]{key}/[/]  ({count})",
+                    f"\U0001f4c1 [bold]{escape(key)}/[/]  ({count})",
                     data=("group", None, None),
                     expand=False,
                 )
@@ -264,54 +264,27 @@ class MigratePane(Container):
             self._source_hint = hint
             self._source_encoded = encoded
             self._selected_sessions.clear()
-            self.query_one("#source-selected", Static).update(f"[bold cyan]{hint}[/]")
+            self.query_one("#source-selected", Static).update(f"[bold cyan]{escape(hint)}[/]")
             self.run_worker(lambda e=encoded, h=hint: self._load_sessions(e, h), thread=True, group="session-load", exclusive=True)
 
     def on_directory_tree_directory_selected(self, event: DirectoryTree.DirectorySelected) -> None:
         target_path = str(event.path)
         self._target_hint = target_path
         self._target_encoded = encode_path(target_path)
-        self.query_one("#target-selected", Static).update(f"[bold green]{target_path}[/]")
+        self.query_one("#target-selected", Static).update(f"[bold green]{escape(target_path)}[/]")
 
     def _load_sessions(self, encoded: str, hint: str) -> None:
         """Load sessions for the selected source project."""
-        session_dir = PROJECTS_DIR / encoded
-        if not session_dir.exists():
-            self.app.call_from_thread(self._populate_session_table, hint, [])
-            return
+        sessions = [
+            (s.session_id, datetime.fromtimestamp(s.last_modified).strftime("%m/%d %H:%M"),
+             " ".join(s.summary.split())[:50], f"{s.file_size / 1024:.0f}KB")
+            for s in get_project_sessions(encoded)
+        ]
+        self.app.call_from_thread(self._on_sessions_loaded, encoded, hint, sessions)
 
-        all_jsonl = list(session_dir.glob("*.jsonl"))
-        sessions = []
-        for jsonl in sorted(all_jsonl, key=lambda f: f.stat().st_mtime, reverse=True):
-            try:
-                stat = jsonl.stat()
-                first_prompt = ""
-                with open(jsonl) as f:
-                    for line in f:
-                        try:
-                            msg = json.loads(line)
-                            if msg.get("type") == "user" and not msg.get("isMeta"):
-                                raw = msg.get("message", {}).get("content", "")
-                                if isinstance(raw, str) and not raw.startswith("<"):
-                                    first_prompt = raw[:50]
-                                    break
-                                elif isinstance(raw, list):
-                                    for block in raw:
-                                        if isinstance(block, dict) and block.get("type") == "text":
-                                            text = block.get("text", "")
-                                            if not text.startswith("<"):
-                                                first_prompt = text[:50]
-                                                break
-                                    if first_prompt:
-                                        break
-                        except (json.JSONDecodeError, KeyError):
-                            continue
-                dt_str = datetime.fromtimestamp(stat.st_mtime).strftime("%m/%d %H:%M")
-                size_kb = stat.st_size / 1024
-                sessions.append((jsonl.stem, dt_str, first_prompt or jsonl.stem[:12], f"{size_kb:.0f}KB"))
-            except OSError:
-                continue
-        self.app.call_from_thread(self._populate_session_table, hint, sessions)
+    def _on_sessions_loaded(self, encoded: str, hint: str, sessions: list[tuple[str, str, str, str]]) -> None:
+        if encoded == self._source_encoded:  # else another source was picked while this one loaded
+            self._populate_session_table(hint, sessions)
 
     def _populate_session_table(self, hint: str, sessions: list[tuple[str, str, str, str]]) -> None:
         """Fill the session DataTable with rows."""
@@ -322,11 +295,11 @@ class MigratePane(Container):
 
         header = self.query_one("#session-header", Static)
         if total == 0:
-            header.update(f"[bold]Source:[/] {hint}  [dim](no sessions)[/]")
+            header.update(f"[bold]Source:[/] {escape(hint)}  [dim](no sessions)[/]")
             return
 
         for sid, dt, prompt, size in sessions:
-            row_key = table.add_row("[dim]○[/]", dt, prompt, size, key=sid)
+            row_key = table.add_row("[dim]○[/]", dt, escape(prompt), size, key=sid)
             self._session_rows[sid] = row_key
         self._selected_sessions.clear()
         self._update_header_count()
@@ -413,7 +386,7 @@ class MigratePane(Container):
         else:
             note = f"[bold cyan]{sel}[/] of {total} selected"
         header.update(
-            f"[bold]Source:[/] {self._source_hint}  ({total} sessions)  {note}  "
+            f"[bold]Source:[/] {escape(self._source_hint)}  ({total} sessions)  {note}  "
             f"[dim]Enter: preview[/]"
         )
 
@@ -435,9 +408,9 @@ class MigratePane(Container):
         total = len(self._session_rows)
         count_info = f"all {total}" if sel == total else f"{sel} of {total}"
         prompt = (
-            t("mig.confirm_copy", src=self._source_hint, tgt=self._target_hint)
+            t("mig.confirm_copy", src=escape(self._source_hint), tgt=escape(self._target_hint))
             if copy
-            else t("mig.confirm", src=self._source_hint, tgt=self._target_hint, mode=self._mode)
+            else t("mig.confirm", src=escape(self._source_hint), tgt=escape(self._target_hint), mode=self._mode)
         )
         self.app.push_screen(
             ConfirmScreen(prompt + f"\n({count_info} sessions selected)"),
@@ -496,11 +469,11 @@ class MigratePane(Container):
                 f"[green]{t('mig.complete')}[/]\n"
                 f"Sessions {'copied' if copy else 'moved'}: {result.sessions_copied}{skipped}\n"
                 f"Memory merged: {'Yes' if result.memory_copied else 'No'}\n"
-                f"{result.message}"
+                f"{escape(result.message)}"
             )
             self.app.notify(t("mig.complete"))
             self.refresh_data()
         else:
-            result_widget.update(f"[red]{t('mig.failed')}:[/] {result.message}")
+            result_widget.update(f"[red]{t('mig.failed')}:[/] {escape(result.message)}")
             self.app.notify(t("mig.failed"), severity="error")
         result_widget.display = True

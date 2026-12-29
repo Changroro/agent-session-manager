@@ -19,8 +19,6 @@ logger = logging.getLogger(__name__)
 
 # --- Path traversal prevention ---
 
-_ALLOWED_ROOTS = (CLAUDE_DIR,)
-
 
 def _validate_path(path: Path, root: Path = CLAUDE_DIR) -> Path:
     """Validate path and return resolved version. Raises ValueError if invalid."""
@@ -66,6 +64,14 @@ def _snapshot_or_raise(path: Path, category: str) -> str:
 # --- Trash functions ---
 
 
+def _forget_cost(forget, *args) -> None:
+    """The session is already in the trash, so a ledger failure must not report the trash as failed."""
+    try:
+        forget(*args)
+    except (OSError, sqlite3.Error) as exc:
+        logger.warning("Session trashed, but its cost record was not removed: %s", exc)
+
+
 def trash_session(dir_name: str) -> bool:
     """Move a session directory to trash, including related session-env dirs."""
     try:
@@ -77,6 +83,10 @@ def trash_session(dir_name: str) -> bool:
         return False
     try:
         resolved = _validate_path(target, PROJECTS_DIR)
+        from asm.services.live import ensure_claude_not_live
+
+        transcripts = list(resolved.glob("*.jsonl"))
+        ensure_claude_not_live([f.stem for f in transcripts], transcripts)
         related = _related_session_envs(dir_name)
         _snapshot_or_raise(resolved, "session")
         for related_path in related:
@@ -84,6 +94,9 @@ def trash_session(dir_name: str) -> bool:
         _trash_related_session_envs(related)
         _log_trash(resolved, "session")
         send2trash(str(resolved))
+        from asm.services import ledger
+
+        _forget_cost(ledger.forget_claude, [target], [f.stem for f in transcripts])
         return True
     except (ValueError, PermissionError, OSError) as e:
         logger.warning("Failed to trash session %s: %s", dir_name, e)
@@ -121,8 +134,11 @@ def _trash_related_session_envs(paths: list[Path]) -> None:
         send2trash(str(path))
 
 
-def trash_single_session_file(project_encoded: str, session_id: str) -> bool:
-    """Move a session's .jsonl and its ``<id>/`` sidecar dir (subagents, tool results) to trash."""
+def trash_single_session_file(project_encoded: str, session_id: str, keep_cost: bool = False) -> bool:
+    """Move a session's .jsonl and its ``<id>/`` sidecar dir (subagents, tool results) to trash.
+
+    ``keep_cost``: the session lives on elsewhere (a move), so its cost record stays.
+    """
     try:
         validate_identifier(project_encoded, "project directory")
         validate_identifier(session_id, "session id")
@@ -145,6 +161,10 @@ def trash_single_session_file(project_encoded: str, session_id: str) -> bool:
         for path in paths:
             _log_trash(path, "session")
             send2trash(str(path))
+        if not keep_cost:
+            from asm.services import ledger
+
+            _forget_cost(ledger.forget_claude, [target, target.with_suffix("")], [session_id])
         return True
     except (ValueError, PermissionError, OSError) as e:
         logger.warning("Failed to trash session file %s: %s", session_id, e)
@@ -290,9 +310,12 @@ def _prune_empty_task_dirs() -> tuple[int, int]:
     """Trash tasks/<sessionId>/ directories that contain no task json files."""
     if not TASKS_DIR.exists():
         return 0, 0
+    from asm.services.live import live_claude_sessions
+
+    live = live_claude_sessions()
     ok, fail = 0, 0
     for d in TASKS_DIR.iterdir():
-        if not d.is_dir() or not _task_dir_is_empty(d):
+        if not d.is_dir() or d.name in live or not _task_dir_is_empty(d):
             continue
         try:
             resolved = _validate_path(d, TASKS_DIR)
@@ -374,7 +397,23 @@ def list_empty_todo_entries() -> list[str]:
     return _list_empty_files(TODOS_DIR) if TODOS_DIR.exists() else []
 
 
-def trash_codex_session(path: str | Path) -> bool:
+_WRITER_SCAN_EVERY = 25  # the /proc scan behind the live check costs more than the trash itself
+
+
+def trash_codex_sessions(paths: list[str | Path]) -> list[bool]:
+    """Trash many rollouts, one result per path; rescans for live writers every few items."""
+    from asm.services import codex_data
+    from asm.services.live import open_writers
+
+    done: list[bool] = []
+    for start in range(0, len(paths), _WRITER_SCAN_EVERY):
+        chunk = paths[start:start + _WRITER_SCAN_EVERY]
+        writers = open_writers([p for path in chunk if (p := codex_data.rollout_on_disk(path))])
+        done += [trash_codex_session(path, writers) for path in chunk]
+    return done
+
+
+def trash_codex_session(path: str | Path, writers: dict[str, list[str]] | None = None) -> bool:
     """Move a Codex rollout session file to trash (validated under CODEX_HOME)."""
     from asm.services import codex_data
 
@@ -392,7 +431,7 @@ def trash_codex_session(path: str | Path) -> bool:
         from asm.services.recovery import _recovery_root
 
         session_id = codex_data.rollout_session_id(resolved)
-        ensure_codex_not_live([session_id], [resolved])
+        ensure_codex_not_live([session_id], [resolved], writers)
         snapshot_id = _snapshot_or_raise(resolved, "codex-session")
         # Drop the thread from Codex's index too (else `codex resume` lists a dead
         # entry); the rows ride along in the snapshot so a restore re-adds them.
@@ -406,6 +445,9 @@ def trash_codex_session(path: str | Path) -> bool:
             codex_data.end_thread_removal(conns, commit=False)
             raise
         codex_data.end_thread_removal(conns, commit=True)
+        from asm.services import ledger
+
+        _forget_cost(ledger.forget_codex, resolved)
         return True
     except (ValueError, PermissionError, OSError, sqlite3.Error) as e:
         logger.warning("Failed to trash codex session %s: %s", path, e)

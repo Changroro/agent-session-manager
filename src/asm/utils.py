@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import os
 from pathlib import Path
 
 # Shared display caps (dashboard + CLI aggregate the same service data).
@@ -12,6 +13,15 @@ RECENT_DAYS_LIMIT = 14       # days kept in sessions-per-day
 SUMMARY_MAX_CHARS = 120      # session title/first-prompt truncation
 
 ZST_SUFFIX = ".zst"
+
+
+def keep_mtime(path: Path, before) -> None:
+    """Give a rewritten file its old time back, so it does not sort as the newest.
+
+    1 ms later than ``before``: a rewrite can keep the size, and the ledger only
+    re-reads a file whose (mtime, size) changed.
+    """
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000))
 
 
 def open_text(path: Path, errors: str | None = None):

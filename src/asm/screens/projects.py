@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import os
 from datetime import datetime
 from pathlib import Path, PurePath
 
 from textual.app import ComposeResult
-from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Input, Static, Tree
 
 from rich.markup import escape
@@ -34,6 +35,7 @@ from asm.i18n import t
 from asm.services.cleaner import trash_sessions, trash_single_session_file
 from asm.utils import format_bytes
 from asm.widgets.action_bar import ActionBar
+from asm.widgets.pane import Pane
 
 
 def _fmt_cost(cost: float) -> str:
@@ -41,6 +43,13 @@ def _fmt_cost(cost: float) -> str:
 
 
 _MARK = "● "
+_ROWS = 500  # session rows added to a node at once; tens of thousands freeze the tree
+
+
+def _walk(node):
+    for child in node.children:
+        yield child
+        yield from _walk(child)
 
 
 class _ProjectTree(Tree):
@@ -54,7 +63,7 @@ class _ProjectTree(Tree):
             pane.toggle_mark(self.cursor_node)
 
 
-class ProjectsPane(Container):
+class ProjectsPane(Pane):
     BINDINGS = [
         ("d", "trash_session", "Trash Session"),
         ("D", "trash_orphaned", "Trash Orphaned"),
@@ -163,6 +172,11 @@ class ProjectsPane(Container):
         self._content_codex_by_cwd: dict[str, list] = {}
         self._content_search_gen = 0
         self._content_search_timer = None
+        # What a tree rebuild must put back.
+        self._open: set[tuple] = set()  # node data of expanded nodes
+        self._tree_filtered = False
+        self._loaded_rows: dict[str, list] = {}  # project path -> its tagged sessions
+        self._more_rows: dict[tuple, list] = {}  # "more" row data -> sessions not shown yet
 
     def on_mount(self) -> None:
         tree = self.query_one("#project-tree", Tree)
@@ -227,6 +241,7 @@ class ProjectsPane(Container):
         self._session_counts = session_counts or {}
         self._marked.clear()
         self._session_cache = None
+        self._loaded_rows = {}
         self._session_cache_gen += 1
         if self._content_search_timer is not None:
             self._content_search_timer.stop()
@@ -339,10 +354,14 @@ class ProjectsPane(Container):
 
     def _build_session_cache(self, gen: int) -> None:
         cache: dict[str, list] = {}
-        for p in self._all_projects:
-            tagged = self._tagged_sessions(p.path)
-            if tagged:
-                cache[p.path] = tagged
+        try:
+            for p in self._all_projects:
+                tagged = self._tagged_sessions(p.path)
+                if tagged:
+                    cache[p.path] = tagged
+        except Exception:
+            self._session_cache_building = False  # the next filter keystroke retries
+            raise
         self.app.call_from_thread(self._on_session_cache_ready, cache, gen)
 
     def _on_session_cache_ready(self, cache: dict[str, list], gen: int) -> None:
@@ -438,7 +457,16 @@ class ProjectsPane(Container):
 
     def _build_tree(self, projects: list[ProjectInfo], orphaned_sessions=None) -> None:
         tree = self.query_one("#project-tree", Tree)
+        if not self._tree_filtered:  # a filter expands nodes by itself
+            self._open = {n.data for n in _walk(tree.root) if n.data and n.children and n.is_expanded}
+        self._tree_filtered = bool(self._filter_query)
+        cursor = []  # the cursor row, then its ancestors
+        node = tree.cursor_node
+        while node is not None and node.data:
+            cursor.append(node.data)
+            node = node.parent
         tree.clear()
+        self._more_rows = {}
         self._project_map = {p.path: p for p in projects}
         all_paths = {p.path for p in projects}
 
@@ -466,6 +494,14 @@ class ProjectsPane(Container):
         # manual review/deletion, not auto-cleaned.
         self._render_duplicates(tree.root)
 
+        nodes = {n.data: n for n in _walk(tree.root)} if cursor else {}
+        found = next((nodes[data] for data in cursor if data in nodes), None)
+        if found is not None:
+            self.call_after_refresh(tree.move_cursor, found)
+
+    def _expanded(self, data: tuple) -> bool:
+        return bool(self._filter_query) or data in self._open
+
     def _render_duplicates(self, root) -> None:
         """Add a top-level group listing duplicated sessions and their copies."""
         dups = self._all_duplicates
@@ -474,7 +510,7 @@ class ProjectsPane(Container):
         group = root.add(
             f"[bold yellow]⚠ {t('proj.duplicates_title')} ({len(dups)})[/]",
             data=("dup_group", None),
-            expand=False,
+            expand=("dup_group", None) in self._open,
         )
         for sid in sorted(dups):
             dirs = dups[sid]
@@ -491,7 +527,7 @@ class ProjectsPane(Container):
                     size = 0
                 hint = decode_path_hint(dir_name)
                 data = ("dup_copy", sid, dir_name)
-                sid_node.add_leaf(self._marked_label(f"{hint}  [dim]({format_bytes(size)})[/]", data), data=data)
+                sid_node.add_leaf(self._marked_label(f"{escape(hint)}  [dim]({format_bytes(size)})[/]", data), data=data)
 
     def _render_tree_actions(self) -> None:
         """Render orphaned sessions action bar below tree."""
@@ -589,18 +625,18 @@ class ProjectsPane(Container):
                 elif collapsed_child_dirs:
                     count = self._count_projects(collapsed_children)
                     group = parent_node.add(
-                        f"[bold]{collapsed_label}/[/]  ({count})",
+                        f"[bold]{escape(collapsed_label)}/[/]  ({count})",
                         data=("group", collapsed_path),
-                        expand=bool(self._filter_query),
+                        expand=self._expanded(("group", collapsed_path)),
                     )
                     self._render_tree_nodes(group, collapsed_children, collapsed_path, all_paths)
             else:
                 # Multiple children - create group node
                 count = self._count_projects(children)
                 group = parent_node.add(
-                    f"[bold]{key}/[/]  ({count})",
+                    f"[bold]{escape(key)}/[/]  ({count})",
                     data=("group", new_path),
-                    expand=bool(self._filter_query),
+                    expand=self._expanded(("group", new_path)),
                 )
                 self._render_tree_nodes(group, children, new_path, all_paths)
 
@@ -615,6 +651,7 @@ class ProjectsPane(Container):
     def _add_project_node(self, parent, p: ProjectInfo, display_name: str, child_dirs: dict, all_paths: set):
         """Add a project node that can be expanded to show sessions."""
         status = "[green]O[/]" if p.exists else "[red]X[/]"
+        display_name = escape(display_name)
         encoded = encode_path(p.path)
         ambiguous = project_paths_for_encoded(encoded)
         if len(ambiguous) > 1:
@@ -643,12 +680,17 @@ class ProjectsPane(Container):
         label = self._marked_label(f"{status} {display_name}{marks_str}{session_str}{cost_str}", ("project", p.path))
         expandable = session_count > 0 or has_codex or bool(matched_sessions)
         if expandable or child_dirs:
-            node = parent.add(label, data=("project", p.path), expand=bool(matched_sessions))
+            reopened = not self._filter_query and ("project", p.path) in self._open
+            node = parent.add(label, data=("project", p.path), expand=bool(matched_sessions) or reopened)
             if matched_sessions:
                 # Title search hit: show only the matching sessions, pre-loaded.
                 self._populate_sessions(node, matched_sessions)
+            elif expandable and reopened and p.path in self._loaded_rows:
+                self._populate_sessions(node, self._loaded_rows[p.path])
             elif expandable:
                 node.add_leaf("[dim]...[/]", data=("placeholder", None))
+                if reopened:
+                    self.run_worker(lambda: self._load_sessions(node, p.path), thread=True)
             if child_dirs:
                 self._render_tree_nodes(node, {k: v for k, v in child_dirs.items()}, p.path, all_paths)
         else:
@@ -666,7 +708,9 @@ class ProjectsPane(Container):
 
     def _tagged_sessions(self, project_path: str) -> list:
         """Claude + Codex sessions for one working directory, newest first."""
-        tagged = [(s, "claude") for s in get_project_sessions(project_path)]
+        # Claude sessions belong to an absolute path that no other registered project shares.
+        single = os.path.isabs(project_path) and len(project_paths_for_encoded(encode_path(project_path))) < 2
+        tagged = [(s, "claude") for s in get_project_sessions(project_path)] if single else []
         if project_path in self._codex_paths:
             from asm.services import codex_data
             tagged += [(s, "codex") for s in codex_data.get_project_sessions(project_path)]
@@ -675,15 +719,22 @@ class ProjectsPane(Container):
 
     def _load_sessions(self, node, project_path: str) -> None:
         # Claude sessions + Codex sessions for the same working directory.
+        gen = self._session_cache_gen
         tagged = self._tagged_sessions(project_path)
-        self.app.call_from_thread(self._populate_sessions, node, tagged)
+        self.app.call_from_thread(self._on_sessions_loaded, node, project_path, tagged, gen)
+
+    def _on_sessions_loaded(self, node, project_path: str, tagged: list, gen: int) -> None:
+        if gen != self._session_cache_gen:
+            return  # refreshed meanwhile; the new tree loads its own rows
+        self._loaded_rows[project_path] = tagged
+        self._populate_sessions(node, tagged)
 
     def _populate_sessions(self, node, tagged) -> None:
         # Remove placeholder
         for child in list(node.children):
             if child.data and child.data[0] == "placeholder":
                 child.remove()
-        for s, source in tagged:
+        for s, source in tagged[:_ROWS]:
             ts = s.last_modified / 1000 if s.last_modified > 1e12 else s.last_modified
             dt = datetime.fromtimestamp(ts).strftime("%m/%d %H:%M") if ts > 0 else "?"
             size_kb = s.file_size / 1024
@@ -693,6 +744,10 @@ class ProjectsPane(Container):
             label = f"{tag} [dim]{dt}[/]  [cyan]{escape(summary)}[/]{sub}  [dim]({size_kb:.0f}KB)[/]"
             data = ("session", s.session_id, s.project_dir, source)
             node.add_leaf(self._marked_label(label, data), data=data)
+        if len(tagged) > _ROWS:
+            more = ("more", node.data)
+            self._more_rows[more] = tagged[_ROWS:]
+            node.add_leaf(f"[dim]… {t('proj.more', count=len(tagged) - _ROWS)}[/]", data=more)
 
     def _marked_label(self, label: str, data: tuple) -> str:
         return f"[bold green]{_MARK}[/]{label}" if data in self._marked else label
@@ -718,11 +773,15 @@ class ProjectsPane(Container):
             return
         kind = node_data[0]
 
-        if kind == "project":
+        if kind == "more":
+            parent, seen = event.node.parent, len(event.node.parent.children)
+            event.node.remove()
+            self._populate_sessions(parent, self._more_rows.pop(node_data))
+            self.call_after_refresh(event.node.tree.move_cursor, parent.children[seen - 1])
+        elif kind == "project":
             path = node_data[1]
             self._selected_project_path = path
-            self._selected_session = None
-            self._selected_session_node = None
+            self._clear_session()
             encoded = encode_path(path)
             if len(project_paths_for_encoded(encoded)) > 1:
                 self._render_detail_actions()
@@ -774,6 +833,13 @@ class ProjectsPane(Container):
             self._show_duplicate_detail(session_id, project_dir)
             self.run_worker(lambda: self._load_messages(session_id, project_dir, "claude"), thread=True)
 
+    def _clear_session(self) -> None:
+        """Nothing is previewed any more, so `o`, `e` and `d` have no session to act on."""
+        self._selected_session = None
+        self._selected_session_node = None
+        self._preview_target = None
+        self._preview_export = None
+
     def _show_duplicate_detail(self, session_id: str, project_dir: str) -> None:
         """Show which project dirs hold copies of a duplicated session."""
         header = self.query_one("#project-detail-header", Static)
@@ -788,17 +854,17 @@ class ProjectsPane(Container):
             except OSError:
                 size = 0
             mark = "[green]▸[/] " if dir_name == project_dir else "  "
-            lines.append(f"{mark}{decode_path_hint(dir_name)}  [dim]({format_bytes(size)})[/]")
+            lines.append(f"{mark}{escape(decode_path_hint(dir_name))}  [dim]({format_bytes(size)})[/]")
         body.update("\n".join(lines))
 
     def _show_project_detail(self, p: ProjectInfo, session_count: int = 0) -> None:
         header = self.query_one("#project-detail-header", Static)
         body = self.query_one("#project-detail-body", Static)
         status = t("proj.status_found") if p.exists else t("proj.status_missing")
-        header.update(f"[bold]{PurePath(p.path).name}[/]")
+        header.update(f"[bold]{escape(PurePath(p.path).name)}[/]")
 
         detail = (
-            f"[bold]Path:[/] {p.path}\n"
+            f"[bold]Path:[/] {escape(p.path)}\n"
             f"[bold]Status:[/] {status}\n"
             f"[bold]Sessions:[/] {session_count}\n"
         )
@@ -826,7 +892,7 @@ class ProjectsPane(Container):
                 detail += f"  Last Session: {last_sid[:12]}...\n"
             mcp = config_data.get("mcpServers", {})
             if mcp:
-                detail += f"  MCP Servers: {', '.join(mcp.keys())}\n"
+                detail += f"  MCP Servers: {escape(', '.join(mcp.keys()))}\n"
             tools = config_data.get("allowedTools", [])
             if tools:
                 detail += f"  Allowed Tools: {len(tools)}\n"
@@ -852,7 +918,12 @@ class ProjectsPane(Container):
             messages = get_session_messages(session_id, project_dir=project_dir, limit=50)
             # Prefer the real project path; fall back to decoding the dir name.
             cwd = project_path or (decode_path_hint(project_dir) if project_dir else None)
-        self.app.call_from_thread(self._show_messages, session_id, messages, source, cwd, project_dir)
+        self.app.call_from_thread(self._on_messages_loaded, session_id, messages, source, cwd, project_dir)
+
+    def _on_messages_loaded(self, session_id: str, messages: list[dict], source: str, cwd: str | None,
+                            project_dir: str | None) -> None:
+        if self._selected_session == (session_id, project_dir, source):  # else another row was opened meanwhile
+            self._show_messages(session_id, messages, source, cwd, project_dir)
 
     def action_export_session(self) -> None:
         """Write the previewed session's full conversation to a markdown file."""
@@ -871,7 +942,7 @@ class ProjectsPane(Container):
         else:
             messages = get_session_messages(session_id, project_dir=project_dir, limit=0)
         if not messages:
-            self.app.call_from_thread(self.app.notify, t("proj.no_messages"), severity="warning")
+            self.app.call_from_thread(self.app.notify, t("proj.no_messages"), severity="warning", markup=True)
             return
         out_dir = Path.home() / "Desktop"
         if not out_dir.exists():
@@ -937,7 +1008,24 @@ class ProjectsPane(Container):
         body.update("\n".join(lines))
 
     def action_trash_session(self) -> None:
-        self._handle_action("trash-marked" if self._marked else "trash-session")
+        """Marked rows, else the row under the cursor, else the previewed session."""
+        tree = self.query_one("#project-tree", Tree)
+        if self._marked or not tree.has_focus:
+            self._handle_action("trash-marked" if self._marked else "trash-session")
+            return
+        node = tree.cursor_node
+        data = node.data if node is not None and node.data else (None,)
+        if data[0] in ("session", "dup_copy"):
+            self._confirm_trash((data[1], data[2], data[3] if data[0] == "session" else "claude"), node)
+        else:
+            self.app.notify(t("common.no_items"))
+
+    def _confirm_trash(self, session: tuple, node) -> None:
+        title = f"{node.label.plain.strip()}\n" if node is not None else ""
+        self.app.push_screen(
+            ConfirmScreen(t("proj.confirm_trash_session", sid=escape(f"{title}{session[0][:16]}..."))),
+            callback=lambda ok: self._do_trash_session(session, node) if ok else None,
+        )
 
     def action_trash_orphaned(self) -> None:
         self._handle_action("trash-orphaned-sessions")
@@ -992,20 +1080,18 @@ class ProjectsPane(Container):
             session = getattr(self, "_selected_session", None)
             if not session:
                 return
-            session_id = session[0]
-            self.app.push_screen(
-                ConfirmScreen(
-                    t("proj.confirm_trash_session", sid=f"{session_id[:16]}...")
-                ),
-                callback=lambda ok: self._do_trash_session() if ok else None,
-            )
+            self._confirm_trash(session, self._selected_session_node)
         elif action_id == "remove-config":
             path = getattr(self, "_selected_project_path", None)
             if not path:
                 return
+            encoded = encode_path(path)
+            if len(project_paths_for_encoded(encoded)) > 1 or any((PROJECTS_DIR / encoded).glob("*.jsonl")):
+                self.app.notify(t("proj.has_sessions"), severity="warning")
+                return
             self.app.push_screen(
                 ConfirmScreen(
-                    t("proj.confirm_remove_config", path=path)
+                    t("proj.confirm_remove_config", path=escape(path))
                 ),
                 callback=lambda ok: self._do_remove_config(path) if ok else None,
             )
@@ -1047,7 +1133,7 @@ class ProjectsPane(Container):
 
         def _work():
             from asm.services import backup
-            from asm.services.cleaner import trash_codex_session
+            from asm.services.cleaner import trash_codex_sessions
 
             # (source, project_dir, session_id); a session marked on its own and
             # through its project is trashed once.
@@ -1061,11 +1147,11 @@ class ProjectsPane(Container):
                     done.update(dict.fromkeys(projects[data[1]], False))
                 else:
                     done[(data[3] if data[0] == "session" else "claude", data[2], data[1])] = False
+            codex = [key for key in done if key[0] == "codex"]
+            done.update(zip(codex, trash_codex_sessions([rollout for _source, rollout, _id in codex])))
             for source, project_dir, session_id in done:
-                done[(source, project_dir, session_id)] = (
-                    trash_codex_session(project_dir) if source == "codex"
-                    else trash_single_session_file(project_dir, session_id)
-                )
+                if source == "claude":
+                    done[(source, project_dir, session_id)] = trash_single_session_file(project_dir, session_id)
             ok = sum(done.values())
             fail = len(done) - ok
             # A marked project with no session left keeps only its config entry.
@@ -1082,7 +1168,7 @@ class ProjectsPane(Container):
 
     def _on_marked_trashed(self, ok: int, fail: int) -> None:
         self.app.notify(t("common.trash_bulk_ok", ok=ok, fail=fail))
-        self._selected_session = None
+        self._clear_session()
         self._render_detail_actions()
         self.refresh_data()
 
@@ -1127,21 +1213,16 @@ class ProjectsPane(Container):
     def _on_codex_moved(self, ok: bool) -> None:
         if ok:
             self.app.notify(t("proj.move_codex_ok"))
-            self._selected_session = None
+            self._clear_session()
             self.refresh_data()
         else:
             self.app.notify(t("common.failed"), severity="error")
 
-    def _do_trash_session(self) -> None:
-        session = getattr(self, "_selected_session", None)
-        if not session:
-            return
-        session_id, project_dir = session[0], session[1]
-        source = session[2] if len(session) > 2 else "claude"
+    def _do_trash_session(self, session: tuple, node) -> None:
+        session_id, project_dir, source = session
         if not project_dir:
             self.app.notify(t("proj.no_dir_info"), severity="error")
             return
-        node = getattr(self, "_selected_session_node", None)
 
         def _work():
             if source == "codex":
@@ -1149,18 +1230,24 @@ class ProjectsPane(Container):
                 ok = trash_codex_session(project_dir)  # project_dir holds the rollout path
             else:
                 ok = trash_single_session_file(project_dir, session_id)
-            self.app.call_from_thread(self._on_session_trashed, ok, session_id, node)
+            self.app.call_from_thread(self._on_session_trashed, ok, session, node)
         self.run_worker(_work, thread=True)
 
-    def _on_session_trashed(self, ok: bool, session_id: str, node) -> None:
-        if ok:
-            self.app.notify(t("proj.trash_ok", sid=f"{session_id[:12]}..."))
-            self._selected_session = None
-            if node:
-                node.remove()
-            self._render_detail_actions(show_trash_session=False, show_remove_config=False)
-        else:
+    def _on_session_trashed(self, ok: bool, session: tuple, node) -> None:
+        if not ok:
             self.app.notify(t("proj.trash_fail"), severity="error")
+            return
+        session_id, project_dir, _source = session
+        self.app.notify(t("proj.trash_ok", sid=f"{session_id[:12]}..."))
+        # Drop it from every list a later rebuild or filter draws from.
+        for rows in (self._session_cache or {}, self._loaded_rows, self._content_codex_by_cwd):
+            for path, tagged in rows.items():
+                rows[path] = [ts for ts in tagged if (ts[0].session_id, ts[0].project_dir) != (session_id, project_dir)]
+        if self._selected_session == session:
+            self._clear_session()
+            self._render_detail_actions()
+        if node is not None and node.parent is not None and node in node.parent.children:
+            node.remove()
 
     def _do_remove_config(self, path: str) -> None:
         def _work():

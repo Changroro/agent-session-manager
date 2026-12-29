@@ -612,6 +612,49 @@ def test_apply_to_claude_builds_parent_uuid_chain(codex_rollout, monkeypatch):
     assert lines[1]["message"]["model"] == "gpt-5.5"
 
 
+def test_mcp_import_into_codex_saves_only_the_config_file(tmp_path, monkeypatch):
+    from asm.services import backup
+
+    home = tmp_path / "codex"
+    home.mkdir()
+    dotfiles = tmp_path / "dotfiles.toml"
+    dotfiles.write_text('model = "x"\n', encoding="utf-8")
+    (home / "config.toml").symlink_to(dotfiles)
+    monkeypatch.setattr(backup, "BACKUP_BASE_DIR", tmp_path / "asm" / "backups")
+    monkeypatch.setattr(agent_import, "CODEX_CONFIG", home / "config.toml")
+    monkeypatch.setattr(agent_import, "_run", lambda argv: subprocess.CompletedProcess(argv, 0, "", ""))
+    monkeypatch.setattr(backup, "create_codex_backup", lambda: pytest.fail("copied every Codex session"))
+
+    plan = agent_import.McpPlan(source="claude", target="codex", new=[
+        agent_import.McpServer(name="s", transport="stdio", command="true")])
+    result = agent_import.apply_mcp(plan)
+
+    assert result.imported == ["s"]
+    saved = Path(result.backup_path)
+    assert not saved.is_symlink() and saved.read_text(encoding="utf-8") == 'model = "x"\n'
+    assert backup.list_backups() == []
+
+
+def test_a_session_with_unencodable_text_fails_alone(codex_rollout, monkeypatch):
+    from asm.services import backup
+
+    monkeypatch.setattr(backup, "create_sessions_backup", lambda: None)
+    monkeypatch.setattr(agent_import, "claude_cli_version", lambda: "2.1.228")
+    plan = agent_import.plan_sessions_to_claude()
+    bad = codex_rollout.with_name(codex_rollout.name.replace(".jsonl", "-bad.jsonl"))
+    lines = codex_rollout.read_text(encoding="utf-8").splitlines()
+    text = json.dumps({"type": "response_item", "payload": {
+        "type": "message", "role": "user", "content": [{"type": "input_text", "text": "broken \ud83d"}]}})
+    bad.write_text("\n".join([lines[0], text, *lines[1:]]) + "\n", encoding="utf-8")
+    good = plan.new[0]
+    plan.new = [agent_import.SessionCandidate(**{**vars(good), "path": str(bad)}), good]
+
+    result = agent_import.apply_sessions_to_claude(plan)
+
+    assert [path for path, _ in result.failed] == [str(bad)]
+    assert [path for path, _ in result.imported] == [str(codex_rollout)]
+
+
 def test_claude_import_is_not_priced_again(codex_rollout, monkeypatch):
     from asm.services import backup
 

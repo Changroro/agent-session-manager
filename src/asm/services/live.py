@@ -93,6 +93,22 @@ def open_writers(paths: Iterable[Path]) -> dict[str, list[str]]:
     return found
 
 
+def ensure_not_written(files: Iterable[Path]) -> None:
+    busy = [f"{p} (pid {', '.join(pids)})" for p, pids in open_writers(files).items()]
+    if busy:
+        raise LiveSessionError("file in use by a running agent; exit it first: " + "; ".join(busy))
+
+
+def ensure_no_live_claude() -> None:
+    """For operations that replace every session at once."""
+    live = live_claude_sessions()
+    if live:
+        raise LiveSessionError(
+            "Claude Code is running; exit it first: "
+            + "; ".join(f"{sid} (pid {info['pid']})" for sid, info in live.items())
+        )
+
+
 def ensure_claude_not_live(session_ids: Iterable[str], files: Iterable[Path] = ()) -> None:
     live = live_claude_sessions()
     busy = [f"{sid} (pid {live[sid]['pid']})" for sid in session_ids if sid in live]
@@ -103,10 +119,17 @@ def ensure_claude_not_live(session_ids: Iterable[str], files: Iterable[Path] = (
         )
 
 
-def ensure_codex_not_live(session_ids: Iterable[str], rollouts: Iterable[Path]) -> None:
+def ensure_codex_not_live(
+    session_ids: Iterable[str], rollouts: Iterable[Path], writers: dict[str, list[str]] | None = None
+) -> None:
+    """``writers`` is a recent :func:`open_writers` result covering ``rollouts`` (bulk callers)."""
     current = os.environ.get("CODEX_THREAD_ID")
     busy = [f"{sid} (this Codex session)" for sid in session_ids if current and sid == current]
-    busy += [f"{p} (pid {', '.join(pids)})" for p, pids in open_writers(rollouts).items()]
+    if writers is None:
+        writers = open_writers(rollouts)
+    else:
+        writers = {p: writers[p] for r in rollouts if (p := os.path.realpath(r)) in writers}
+    busy += [f"{p} (pid {', '.join(pids)})" for p, pids in writers.items()]
     if busy:
         raise LiveSessionError(
             "session in use by a running Codex; close that thread or stop the app server first: "

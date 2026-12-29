@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from asm.models import PROJECTS_DIR, decode_path_hint, encode_path
-from asm.utils import strict_child, validate_identifier
+from asm.utils import keep_mtime, strict_child, validate_identifier
 
 logger = logging.getLogger(__name__)
 
@@ -29,15 +29,17 @@ class MigrateResult:
 
 
 def get_available_projects() -> list[tuple[str, str]]:
-    """Get list of (encoded_name, decoded_hint) for available project dirs."""
+    """Get list of (encoded_name, project path) for available project dirs."""
     if not PROJECTS_DIR.exists():
         return []
-    result = []
-    for d in sorted(PROJECTS_DIR.iterdir()):
-        if d.is_dir():
-            hint = decode_path_hint(d.name)
-            result.append((d.name, hint))
-    return result
+    from asm.services.claude_data import _dir_project_path
+
+    # The name alone is lossy ("-w-my-app"): rewriting moved sessions needs the real path.
+    return [
+        (d.name, _dir_project_path(d) or decode_path_hint(d.name))
+        for d in sorted(PROJECTS_DIR.iterdir())
+        if d.is_dir()
+    ]
 
 
 def find_similar_dirs(target_encoded: str) -> list[str]:
@@ -166,7 +168,7 @@ def migrate_sessions(
             dest_file = target_dir / f"{tid}.jsonl"
             dest_side = target_dir / tid
             if not copy and mode == "overwrite" and dest_file.exists():
-                if not cleaner.trash_single_session_file(target_encoded, tid):
+                if not cleaner.trash_single_session_file(target_encoded, tid, keep_cost=True):
                     raise OSError(f"could not trash existing target session {tid}")
             if dest_file.exists() or dest_side.exists() or dest_side.is_symlink():
                 raise OSError(f"target already has session data for {tid}: {target_dir}")
@@ -187,7 +189,7 @@ def migrate_sessions(
             kept = []
             msg = f"{len(moved)} sessions copied (new ids: {', '.join(id_map[s] for s in moved)})"
         else:
-            kept = [sid for sid in moved if not cleaner.trash_single_session_file(source_encoded, sid)]
+            kept = [sid for sid in moved if not cleaner.trash_single_session_file(source_encoded, sid, keep_cost=True)]
             _drop_index_entries(source_dir / "sessions-index.json", set(moved) - set(kept))
             msg = f"{len(moved)} sessions moved"
         if skipped:
@@ -336,7 +338,9 @@ def _rewrite_paths(
             if id_map:
                 _replace_ids(obj, id_map)
             updated.append(json.dumps(obj, ensure_ascii=False))
+        before = jsonl.stat()
         jsonl.write_text("\n".join(updated) + "\n", encoding="utf-8")
+        keep_mtime(jsonl, before)
 
 
 _ID_KEYS = {"sessionId", "session_id"}

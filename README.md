@@ -52,7 +52,7 @@ same view filtered to **Claude** and to **Codex**:
 - Per-model token & cost breakdown (Opus / Sonnet / Haiku / GPT-5.x), each row tagged by source
 - Daily / weekly / monthly usage tables (one scan, all periods) and a Top-10 project cost chart
 - Accurate pricing fetched **live from LiteLLM** (15-min cache, offline fallback to the bundled table) — new models are priced correctly without waiting for a release, and the dashboard always shows which rate source was used
-- **Persistent usage ledger** (`~/.asm/usage.db`): sessions are parsed once and re-scanned only when they change, each one valued at the rates in effect when it was scanned (old sessions are never re-priced), and **cost history survives** even after Claude Code prunes old transcripts — Codex history is indexed in full, no recent-N cap
+- **Persistent usage ledger** (`~/.asm/usage.db`): sessions are parsed once and re-scanned only when they change, each one valued at the rates in effect when it was scanned (old sessions are never re-priced), and **cost history survives** even after Claude Code prunes old transcripts (a session you delete in asm takes its cost record with it) — Codex history is indexed in full, no recent-N cap
 
 ### Unified sessions (Claude + Codex)
 - One tree: Claude projects and Codex working directories together, each session tagged **C** / **X**
@@ -72,7 +72,7 @@ same view filtered to **Claude** and to **Codex**:
 - **MCP servers, both ways:** compares `~/.codex/config.toml` with `~/.claude.json`, lists what only one side has, and adds it through that agent's own `mcp add` CLI (so file format and comments stay intact). Auth headers and env vars are carried over verbatim; `codex mcp add` can't express HTTP headers, so those are appended as `[mcp_servers.<name>.http_headers]`
 - **Session copies, both ways:** Claude transcripts become Codex rollout threads and vice versa — verified end-to-end by resuming the result in the real CLI. Claude→Codex writes the same `content_sha256` ledger the official importer uses, so it won't duplicate what Codex already imported, and unlike `/import` you pick the sessions (no 30-day / 50-session cap)
 - Imported copies carry **zeroed token usage**, so a copied session is never priced twice
-- Everything is planned before it's written: a preview lists importable / skipped / unsupported items, and a backup snapshot is taken before the first write
+- Everything is planned before it's written: a preview lists importable / skipped / unsupported items, and any existing file an import edits is snapshotted first (sessions are only ever added)
 - **Nothing is preselected.** A plan covers the newest 200 transcripts (hashing every one of 25k+ rollouts would be slow) and states how many older ones it left out, so a truncated list never reads as "that's all of them"
 
 ### Safe by default
@@ -149,7 +149,7 @@ Both sources are always available; `--source` only sets the dashboard's initial 
 
 ### Headless CLI
 
-Data operations have headless subcommands for scripts and AI agents. Instruction editing, Codex cwd moves, and Artifact browser/clipboard actions remain TUI actions. In a terminal you get rich tables; piped output is plain text, and `--json` gives machine-readable output.
+Data operations have headless subcommands for scripts and AI agents. Instruction editing and Artifact browser/clipboard actions remain TUI actions. In a terminal you get rich tables; piped output is plain text, and `--json` gives machine-readable output.
 
 ```bash
 # Read-only

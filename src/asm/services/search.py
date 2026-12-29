@@ -49,10 +49,12 @@ def _flexible_regex(query: str) -> str | None:
     body containing "warp 한글" and vice-versa. Returns None for an all-space /
     empty query. Characters are escaped, so regex metacharacters are literal.
     """
-    chars = [re.escape(c) for c in query if not c.isspace()]
+    # Bodies are raw JSON lines: quotes and backslashes are escaped there, and a
+    # line break is the two characters "\\n".
+    chars = [r"\\?" + re.escape(c) if c in '"\\' else re.escape(c) for c in query if not c.isspace()]
     if not chars:
         return None
-    return r"\s*".join(chars)
+    return r"(?:\s|\\[nrt])*".join(chars)
 
 
 def _never() -> bool:
@@ -65,7 +67,8 @@ def _iter_ripgrep(pattern: str, root: Path, glob: str, cancelled: Callable[[], b
     errfile = tempfile.TemporaryFile()
     unzip = ["--search-zip"] if glob.endswith(ZST_SUFFIX) else []
     proc = subprocess.Popen(
-        [shutil.which("rg"), "-l", "-i", *unzip, "-e", pattern, "-g", glob, str(root)],
+        # --no-ignore: a dotfiles .gitignore over ~/.claude must not hide sessions.
+        [shutil.which("rg"), "-l", "-i", "--no-ignore", "--hidden", *unzip, "-e", pattern, "-g", glob, str(root)],
         stdout=subprocess.PIPE,
         stderr=errfile,
         text=True,
@@ -91,14 +94,14 @@ def _iter_ripgrep(pattern: str, root: Path, glob: str, cancelled: Callable[[], b
 
 def _iter_python(query: str, root: Path, glob: str, cancelled: Callable[[], bool]) -> Iterator[Path]:
     """Content scan for machines without ripgrep (slower)."""
-    needle = normalize(query)
+    pattern = re.compile(_flexible_regex(query) or r"(?!)", re.IGNORECASE)
     try:
         for f in root.rglob(glob):
             if cancelled():
                 return
             try:
                 with open_text(f, errors="ignore") as fh:
-                    if any(needle in normalize(line) for line in fh):
+                    if any(pattern.search(line) for line in fh):
                         yield f
             except (OSError, ZstdError) as exc:
                 raise SearchError(f"cannot read search file {f}: {exc}") from exc
@@ -145,25 +148,8 @@ def iter_claude_hits(query: str, cancelled: Callable[[], bool] = _never) -> Iter
             yield hit
 
 
-def iter_claude_session_ids(query: str, cancelled: Callable[[], bool] = _never) -> Iterator[str]:
-    """Claude session ids whose transcript (or subagent transcript) contains ``query``."""
-    seen: set[str] = set()
-    for sid, _sub in iter_claude_hits(query, cancelled):
-        if sid not in seen:
-            seen.add(sid)
-            yield sid
-
-
 def iter_codex_rollout_paths(query: str, cancelled: Callable[[], bool] = _never) -> Iterator[str]:
     """Absolute paths of Codex rollout files whose body contains ``query``."""
     for glob in ("rollout-*.jsonl", "rollout-*.jsonl" + ZST_SUFFIX):
         for f in _iter_grep(query.strip(), CODEX_SESSIONS_DIR.resolve(), glob, cancelled):
             yield str(f)
-
-
-def search_claude_session_ids(query: str) -> set[str]:
-    return set(iter_claude_session_ids(query))
-
-
-def search_codex_rollout_paths(query: str) -> set[str]:
-    return set(iter_codex_rollout_paths(query))

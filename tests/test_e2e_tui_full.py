@@ -201,7 +201,7 @@ def test_backups_full_backup_confirm_flow(monkeypatch, tmp_path: Path):
         await _settle(pilot, 0.3)
         pane = app.query_one("BackupsPane")
         pane._handle_action("full-backup")
-        await pilot.pause()
+        await _settle(pilot, 0.3)  # the copy size is measured off the UI thread first
         assert len(app.screen_stack) == 2
         from textual.widgets import Static
         dialog_text = str(app.screen.query_one("#confirm-question", Static).render())

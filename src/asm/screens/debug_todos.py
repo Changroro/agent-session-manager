@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from textual.app import ComposeResult
-from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import DataTable, Input, Static
 
 from asm.models import DEBUG_DIR
@@ -22,9 +22,10 @@ from asm.services.cleaner import (
 )
 from asm.utils import format_bytes
 from asm.widgets.action_bar import ActionBar
+from asm.widgets.pane import Pane
 
 
-class DebugTodosPane(Container):
+class DebugTodosPane(Pane):
     """View and manage debug files and todos."""
 
     BINDINGS = [

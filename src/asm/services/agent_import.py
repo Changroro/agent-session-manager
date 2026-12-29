@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import tomllib
 import uuid
@@ -39,14 +40,6 @@ TITLE_MAX_CHARS = 80
 # Hashing every transcript costs a full read; this box already holds 25k Codex
 # rollouts, so a plan covers the newest N and reports the rest as truncated.
 SESSION_PLAN_LIMIT = 200
-
-
-def _has_entries(path: Path) -> bool:
-    if not path.exists():
-        return False
-    if path.is_file():
-        return True
-    return any(path.iterdir())
 
 
 @dataclass(frozen=True)
@@ -286,6 +279,21 @@ def _restore_config_bytes(before: bytes | None) -> None:
     tmp.replace(CODEX_CONFIG)
 
 
+def _save_copy(path: Path) -> str:
+    """Copy the one existing file an import edits into ``~/.asm/backups/imports/``."""
+    from asm.services import backup
+
+    try:
+        folder = backup._ensure_backup_dir() / "imports"
+        folder.mkdir(exist_ok=True)
+        dest = folder / f"{datetime.now():%Y-%m-%d_%H-%M-%S-%f}-{path.name}"
+        shutil.copyfile(path, dest)
+        backup._restrict(dest)
+    except OSError as exc:
+        raise AgentImportError(f"could not save a copy of {path} before the import: {exc}") from exc
+    return str(dest)
+
+
 def apply_mcp(plan: McpPlan, dry_run: bool = False) -> McpResult:
     """Add every server in ``plan.new`` to the target agent via its own CLI."""
     result = McpResult()
@@ -299,8 +307,7 @@ def apply_mcp(plan: McpPlan, dry_run: bool = False) -> McpResult:
 
     target_config = CODEX_CONFIG if plan.target == "codex" else CLAUDE_JSON
     if target_config.exists():
-        create_backup = backup.create_codex_backup if plan.target == "codex" else backup.create_config_backup
-        result.backup_path = create_backup()
+        result.backup_path = _save_copy(CODEX_CONFIG) if plan.target == "codex" else backup.create_config_backup()
         if not result.backup_path:
             raise AgentImportError("MCP target safety backup failed")
 
@@ -734,13 +741,10 @@ def apply_sessions_to_codex(plan: SessionPlan, dry_run: bool = False) -> Session
     if not plan.new:
         return result
 
-    from asm.services import backup
-
     cli_version = codex_cli_version()
-    if _has_entries(CODEX_SESSIONS_DIR):
-        result.backup_path = backup.create_codex_backup()
-        if not result.backup_path:
-            raise AgentImportError("Codex session safety backup failed")
+    # Imports only add rollouts; the import record is the one existing file they edit.
+    if CODEX_IMPORT_RECORDS.exists():
+        result.backup_path = _save_copy(CODEX_IMPORT_RECORDS)
 
     for candidate in plan.new:
         created = datetime.now().astimezone()
@@ -750,9 +754,9 @@ def apply_sessions_to_codex(plan: SessionPlan, dry_run: bool = False) -> Session
             lines = _rollout_lines(turns, cwd, thread_id, created, total_tokens, cli_version)
             target = _rollout_path(thread_id, created)
             target.parent.mkdir(parents=True, exist_ok=True)
-            payload = "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
+            payload = "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines).encode("utf-8")
             tmp = target.with_suffix(".jsonl.tmp")
-            tmp.write_text(payload, encoding="utf-8")
+            tmp.write_bytes(payload)
             tmp.replace(target)
             try:
                 _write_import_record(candidate, thread_id, created)
@@ -760,7 +764,7 @@ def apply_sessions_to_codex(plan: SessionPlan, dry_run: bool = False) -> Session
                 if target.exists():
                     target.unlink()
                 raise
-        except (AgentImportError, OSError) as exc:
+        except (AgentImportError, OSError, ValueError) as exc:  # ValueError: text UTF-8 cannot encode
             result.failed.append((candidate.path, str(exc)))
             continue
         result.imported.append((candidate.path, thread_id))
@@ -1007,13 +1011,7 @@ def apply_sessions_to_claude(plan: SessionPlan, dry_run: bool = False) -> Sessio
     if not plan.new:
         return result
 
-    from asm.services import backup
-
-    version = claude_cli_version()
-    if _has_entries(PROJECTS_DIR):
-        result.backup_path = backup.create_sessions_backup()
-        if not result.backup_path:
-            raise AgentImportError("Claude session safety backup failed")
+    version = claude_cli_version()  # imports only add transcripts, so there is nothing to back up
 
     for candidate in plan.new:
         when = datetime.now().astimezone()
@@ -1025,9 +1023,9 @@ def apply_sessions_to_claude(plan: SessionPlan, dry_run: bool = False) -> Sessio
             lines = _claude_lines(turns, cwd, session_id, model, version)
             target = PROJECTS_DIR / encode_path(cwd) / f"{session_id}.jsonl"
             target.parent.mkdir(parents=True, exist_ok=True)
-            payload = "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
+            payload = "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines).encode("utf-8")
             tmp = target.with_suffix(".jsonl.tmp")
-            tmp.write_text(payload, encoding="utf-8")
+            tmp.write_bytes(payload)
             tmp.replace(target)
             try:
                 _write_claude_import_record(candidate, session_id, when)
@@ -1035,7 +1033,7 @@ def apply_sessions_to_claude(plan: SessionPlan, dry_run: bool = False) -> Sessio
                 if target.exists():
                     target.unlink()
                 raise
-        except (AgentImportError, OSError) as exc:
+        except (AgentImportError, OSError, ValueError) as exc:  # ValueError: text UTF-8 cannot encode
             result.failed.append((candidate.path, str(exc)))
             continue
         result.imported.append((candidate.path, session_id))

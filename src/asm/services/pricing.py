@@ -30,12 +30,16 @@ _FABLE = (10.0, 50.0, 1.00, 12.50)         # fable/mythos 5
 
 # Exact per-model rates (keyed by the model id with the date suffix stripped).
 _RATES: dict[str, tuple[float, float, float, float]] = {
+    "claude-3-opus": _OPUS_LEGACY,
+    "claude-opus-4": _OPUS_LEGACY,
     "claude-opus-4-0": _OPUS_LEGACY,
     "claude-opus-4-1": _OPUS_LEGACY,
     "claude-opus-4-5": _OPUS,
     "claude-opus-4-6": _OPUS,
     "claude-opus-4-7": _OPUS,
     "claude-opus-4-8": _OPUS,
+    "claude-3-5-sonnet": _SONNET,
+    "claude-3-7-sonnet": _SONNET,
     "claude-sonnet-4-5": _SONNET,
     "claude-sonnet-4-6": _SONNET,
     "claude-sonnet-4": _SONNET,
@@ -79,7 +83,10 @@ def _validate_live_db(data) -> dict[str, dict]:
         if not relevant:
             continue
         fields = ["input_cost_per_token", "output_cost_per_token"] + [
-            f for f in ("cache_read_input_token_cost", "cache_creation_input_token_cost") if f in entry
+            f for f in (
+                "cache_read_input_token_cost", "cache_creation_input_token_cost",
+                "cache_creation_input_token_cost_above_1hr",
+            ) if f in entry
         ]
         if all(
             isinstance(entry.get(f), (int, float)) and math.isfinite(entry[f]) and entry[f] >= 0
@@ -106,7 +113,7 @@ def rates_source() -> str:
 
 def _relevant_entry(key: str) -> bool:
     k = key.lower()
-    return "claude" in k or k.startswith("gpt-") or k.startswith("openai/gpt-")
+    return "claude" in k or k.removeprefix("openai/").startswith(("gpt-", "o1", "o3", "o4", "codex-"))
 
 
 def load_live_rates(force: bool = False) -> str:
@@ -238,6 +245,14 @@ def _rates_for(model: str) -> tuple[float, float, float, float]:
     raise PricingDataError(f"unknown Claude model: {model}")
 
 
+def _cache_1h_rate(model: str, input_rate: float) -> float:
+    """Per-1M rate for cache writes with a one-hour lifetime (what Claude Code uses)."""
+    name = _normalize(model)
+    entry = _live_lookup((name, f"anthropic/{name}", f"anthropic.{name}")) or {}
+    live = entry.get("cache_creation_input_token_cost_above_1hr")
+    return live * 1e6 if live is not None else input_rate * 2
+
+
 def display_model(model: str) -> str:
     """Canonical display name for a Claude model id (date suffix stripped)."""
     return _normalize(model)
@@ -250,11 +265,14 @@ def calc_cost(usage: dict, model: str) -> float:
     out = usage.get("output_tokens", 0)
     cache_read = usage.get("cache_read_input_tokens", 0)
     cache_create = usage.get("cache_creation_input_tokens", 0)
+    # The total covers both lifetimes; the split is optional.
+    hour = min((usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens", 0) or 0, cache_create)
     return (
         inp * inp_r
         + out * out_r
         + cache_read * cr_r
-        + cache_create * cw_r
+        + (cache_create - hour) * cw_r
+        + (hour * _cache_1h_rate(model, inp_r) if hour else 0)
     ) / 1_000_000
 
 
@@ -292,6 +310,8 @@ _GPT_RATES: dict[str, tuple[float, float, float]] = {
     "gpt-4.1-mini": (0.4, 1.6, 0.1),
     "gpt-4o": (2.5, 10.0, 1.25),
     "gpt-4o-mini": (0.15, 0.6, 0.075),
+    "o3": (2.0, 8.0, 0.5),
+    "o4-mini": (1.1, 4.4, 0.275),
 }
 
 
@@ -300,6 +320,9 @@ def _openai_rates_for(model: str) -> tuple[float, float, float]:
     for marker in ("-2024", "-2025", "-2026", "-2027"):
         name = name.split(marker)[0]
     live = _live_openai_rates(name)
+    if live is None and "/" in name:  # a proxy's route name, e.g. "team/gpt-5.5"
+        name = name.rsplit("/", 1)[1]
+        live = _live_openai_rates(name)
     if live is not None:
         return live
     if name in _GPT_RATES:

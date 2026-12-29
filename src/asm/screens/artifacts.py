@@ -4,16 +4,18 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from rich.markup import escape
 from textual.app import ComposeResult
-from textual.containers import Container, Vertical
+from textual.containers import Vertical
 from textual.widgets import DataTable, Static
 
 from asm.i18n import t
 from asm.models import decode_path_hint
 from asm.services.artifacts import ArtifactInfo, list_artifacts
+from asm.widgets.pane import Pane
 
 
-class ArtifactsPane(Container):
+class ArtifactsPane(Pane):
     BINDINGS = [
         ("o", "open_artifact", "Open in Browser"),
         ("c", "copy_url", "Copy URL"),
@@ -74,7 +76,7 @@ class ArtifactsPane(Container):
             )
             title = f"{a.favicon} {a.title}" if a.favicon else a.title
             project = decode_path_hint(a.project_dir) if a.project_dir else ""
-            table.add_row(published, title, project, a.url, key=str(i))
+            table.add_row(published, escape(title), escape(project), escape(a.url), key=str(i))
 
     def _selected(self) -> ArtifactInfo | None:
         table = self.query_one("#artifacts-table", DataTable)
