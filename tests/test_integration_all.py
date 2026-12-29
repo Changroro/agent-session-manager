@@ -496,3 +496,157 @@ def test_projects_resume_action_sets_target_and_exits(monkeypatch, tmp_path):
         assert app.resume_target == ("sid-1", "claude", "/work/proj")
 
     asyncio.run(run())
+
+
+def _compress(path: Path) -> Path:
+    """What Codex does to an older rollout: replace it with ``<name>.zst``."""
+    import zstandard
+
+    packed = path.with_name(path.name + ".zst")
+    packed.write_bytes(zstandard.ZstdCompressor().compress(path.read_bytes()))
+    path.unlink()
+    return packed
+
+
+class TestCompressedCodexRollouts:
+    _state_db_with_thread = TestCodexFeatures._state_db_with_thread
+    _db_rows = TestCodexFeatures._db_rows
+
+    def test_compressing_a_scanned_rollout_keeps_one_session_and_its_cost(self, monkeypatch, tmp_path):
+        from unittest.mock import patch
+
+        from asm.services import ledger
+
+        env = _setup_fake_codex(monkeypatch, tmp_path)
+        cost = codex_data.get_usage_data()["total_cost"]
+        plain = env["sessions_dir"] / "2026" / "06" / "01" / "rollout-a.jsonl"
+        size = plain.stat().st_size
+
+        packed = _compress(plain)
+        codex_data.refresh()
+        # Same content, so the rescan must not decompress and re-parse it.
+        with patch.object(codex_data, "_scan_session", side_effect=AssertionError("re-parsed")):
+            ses = codex_data.get_project_sessions("/work/proj-a")
+
+        assert [s.session_id for s in ses] == ["aaaa"]
+        assert ses[0].project_dir == str(packed) and ses[0].file_size == size
+        assert codex_data.total_session_count() == 2 and len(ledger.codex_records()) == 2
+        assert codex_data.get_usage_data()["total_cost"] == cost
+        # A path remembered from before the compression still opens the session.
+        msgs = codex_data.get_session_messages("aaaa", str(plain))
+        assert {m["type"] for m in msgs} == {"user", "assistant"}
+
+    def test_rollout_first_seen_compressed_is_listed_and_priced(self, monkeypatch, tmp_path):
+        env = _setup_fake_codex(monkeypatch, tmp_path)
+        plain = env["sessions_dir"] / "2026" / "06" / "01" / "rollout-b.jsonl"
+        size = plain.stat().st_size
+        packed = _compress(plain)
+
+        assert {p.path for p in codex_data.get_projects()} == {"/work/proj-a", "/work/proj-b"}
+        ses = codex_data.get_project_sessions("/work/proj-b")
+        assert ses[0].project_dir == str(packed) and ses[0].file_size == size
+        assert codex_data.get_project_cost_map()["/work/proj-b"] > 0
+
+    def test_trash_and_restore_compressed_session(self, monkeypatch, tmp_path):
+        env = _setup_fake_codex(monkeypatch, tmp_path)
+        sid = "019ddddd-da44-7a72-8b78-912063531fae"
+        plain = env["sessions_dir"] / "2026" / "06" / "01" / f"rollout-2026-06-01T09-00-00-{sid}.jsonl"
+        plain.write_text(json.dumps({"type": "session_meta", "payload": {"id": sid, "cwd": "/work/proj-a"}}) + "\n")
+        db = self._state_db_with_thread(env, plain, sid)  # Codex keeps the .jsonl name in its index
+        before = self._db_rows(db)
+        packed = _compress(plain)
+
+        assert codex_data.find_session(sid).project_dir == str(packed)
+        assert cleaner.trash_codex_session(str(plain)) is True
+
+        assert not packed.exists()
+        assert self._db_rows(db)["threads"] == [("other", "x", "/w", "o")]
+        item = next(i for i in recovery.list_recovery_items() if i.category == "codex-session")
+        ok, _msg = recovery.restore_recovery_item(item.id)
+        assert ok and packed.exists() and self._db_rows(db) == before
+
+    def test_move_compressed_session_stays_compressed(self, monkeypatch, tmp_path):
+        env = _setup_fake_codex(monkeypatch, tmp_path)
+        packed = _compress(env["sessions_dir"] / "2026" / "06" / "01" / "rollout-a.jsonl")
+
+        assert codex_data.move_session(str(packed), "/work/proj-c") is True
+
+        codex_data.refresh()
+        assert packed.exists() and not Path(codex_data.rollout_key(packed)).exists()
+        assert [s.session_id for s in codex_data.get_project_sessions("/work/proj-c")] == ["aaaa"]
+        assert codex_data.get_project_sessions("/work/proj-a") == []
+
+    def test_project_without_rollouts_is_not_listed_but_keeps_cost_history(self, monkeypatch, tmp_path):
+        env = _setup_fake_codex(monkeypatch, tmp_path)
+        cost = codex_data.get_usage_data()["total_cost"]
+        (env["sessions_dir"] / "2026" / "06" / "01" / "rollout-a.jsonl").unlink()
+        codex_data.refresh()
+
+        assert {p.path for p in codex_data.get_projects()} == {"/work/proj-b"}
+        assert codex_data.get_usage_data()["total_cost"] == cost
+
+    def test_compressed_rollout_with_a_stale_ledger_id_is_reparsed_once(self, monkeypatch, tmp_path):
+        import sqlite3
+
+        from asm.services import ledger
+
+        env = _setup_fake_codex(monkeypatch, tmp_path)
+        sid = "019ddddd-da44-7a72-8b78-912063531fae"
+        plain = env["sessions_dir"] / "2026" / "06" / "01" / f"rollout-2026-06-01T09-00-00-{sid}.jsonl"
+        plain.write_text(json.dumps({"type": "session_meta", "payload": {"id": sid, "cwd": "/work/proj-a"}}) + "\n")
+        ledger.update_codex()
+        with sqlite3.connect(ledger._db_path()) as conn:  # as left by the old subagent scan
+            conn.execute("UPDATE codex_sessions SET session_id = 'parent' WHERE path = ?", (str(plain),))
+        _compress(plain)
+
+        assert ledger.update_codex() == 1
+        assert ledger.update_codex() == 0
+        ids = {r["id"] for r in ledger.codex_records() if r["path"] == str(plain)}
+        assert ids == {sid}
+
+
+class TestCodexHomeAlias:
+    """CODEX_HOME may be a second dir whose ``sessions`` symlinks to the real one."""
+
+    def test_alias_home_shares_one_ledger_row_per_rollout(self, monkeypatch, tmp_path):
+        from asm.services import ledger
+
+        env = _setup_fake_codex(monkeypatch, tmp_path)
+        cost = codex_data.get_usage_data()["total_cost"]
+        alias = tmp_path / ".codex-alias" / "sessions"
+        alias.parent.mkdir()
+        alias.symlink_to(env["sessions_dir"], target_is_directory=True)
+
+        monkeypatch.setattr(codex_data, "CODEX_SESSIONS_DIR", alias)
+        codex_data.refresh()
+
+        assert codex_data.get_usage_data()["total_cost"] == cost
+        assert len(ledger.codex_records()) == 2
+        assert len(codex_data.get_project_sessions("/work/proj-a")) == 1
+
+    def test_rows_left_by_an_alias_home_are_merged_into_the_real_ones(self, monkeypatch, tmp_path):
+        import sqlite3
+
+        from asm.services import ledger
+
+        env = _setup_fake_codex(monkeypatch, tmp_path)
+        cost = codex_data.get_usage_data()["total_cost"]
+        alias = tmp_path / ".codex-alias" / "sessions"
+        alias.parent.mkdir()
+        alias.symlink_to(env["sessions_dir"], target_is_directory=True)
+        real = env["sessions_dir"] / "2026" / "06" / "01"
+        with sqlite3.connect(ledger._db_path()) as conn:
+            # rollout-a: counted under both names. rollout-b: only under the alias.
+            conn.execute(
+                "INSERT INTO codex_sessions SELECT replace(path, ?, ?), session_id, cwd, model, started, mtime,"
+                " size, input, cached_input, output, cost, first_prompt, git_branch FROM codex_sessions",
+                (str(env["sessions_dir"]), str(alias)),
+            )
+            conn.execute("DELETE FROM codex_sessions WHERE path = ?", (str(real / "rollout-b.jsonl"),))
+
+        codex_data.refresh()
+
+        assert codex_data.get_usage_data()["total_cost"] == cost
+        assert sorted(r["path"] for r in ledger.codex_records()) == [
+            str(real / "rollout-a.jsonl"), str(real / "rollout-b.jsonl"),
+        ]

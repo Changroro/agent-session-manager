@@ -55,7 +55,7 @@
 
 ### 통합 세션 (Claude + Codex)
 - 한 트리에 Claude 프로젝트와 Codex 작업 디렉토리를 함께, 각 세션을 **C** / **X**로 구분
-- 프로젝트를 펼쳐 양쪽 에이전트 대화를 미리보기, 개별 세션 삭제
+- 프로젝트를 펼쳐 양쪽 에이전트 대화를 미리보기, 세션 하나를 삭제하거나 `Space`로 세션·프로젝트를 여러 개 표시해 한 번에 삭제
 - **instruction 편집:** 프로젝트별 `CLAUDE.md`·`CLAUDE.local.md`·`AGENTS.md`·`AGENTS.local.md`를 내장 편집기로 보기/편집/생성(Ctrl+S 저장)
 - **Codex 세션 이동:** 다른 작업 디렉토리로 이동(세션의 `cwd` 재작성 — `codex resume --cd`가 세션을 연결하는 방식)
 - **고아 정리:** 매칭 프로젝트 없는 Claude 세션·파일히스토리·디버그·task 일괄 정리
@@ -95,7 +95,7 @@
 |:---|:---|
 | `~/.claude.json` · `~/.claude/projects/` | Claude 프로젝트·비용·세션 JSONL |
 | `~/.claude/file-history/` · `debug/` · `tasks/` | 스냅샷·디버그 로그·세션별 task 목록 |
-| `~/.codex/sessions/` | Codex rollout 세션 파일 |
+| `~/.codex/sessions/` | Codex rollout 세션 파일 (Codex가 `.jsonl.zst`로 압축한 오래된 세션 포함) |
 | `~/.asm/backups/` · `trash-log.jsonl` · `usage.db` | 백업(기존 `~/.cc-tui`에서 자동 이전)·삭제 감사 로그·사용량 장부 |
 
 ---
@@ -164,7 +164,7 @@ asm backup list / asm recovery list
 # 변경 — 실행 전 항상 확인을 묻습니다(--yes로 생략). TUI와 동일하게
 # 모든 삭제는 OS 휴지통 + 복구 스냅샷을 경유합니다.
 asm clean empty --dry-run         # empty | orphaned | debug | todos
-asm trash <session-id>
+asm trash <session-id> [<session-id> ...]
 asm backup create --type full     # config|full|settings|plugins|sessions|codex
 asm backup restore <path> / asm recovery restore <id>
 asm move /old/project /new/project                # 그 프로젝트 세션 전부 이동(Claude+Codex), 원본은 휴지통

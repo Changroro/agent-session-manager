@@ -10,6 +10,7 @@ from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.widgets import Input, Static, Tree
 
 from rich.markup import escape
+from rich.text import Text
 
 from asm.models import PROJECTS_DIR, ProjectInfo, decode_path_hint, encode_path
 from asm.screens.confirm import ConfirmScreen
@@ -37,6 +38,20 @@ from asm.widgets.action_bar import ActionBar
 
 def _fmt_cost(cost: float) -> str:
     return f"${cost / 1000:.1f}k" if cost >= 1000 else f"${cost:.2f}"
+
+
+_MARK = "● "
+
+
+class _ProjectTree(Tree):
+    # Tree binds Space to expand/collapse, which Enter already does; here it
+    # marks rows for bulk trash, like Space in the File History / Debug tabs.
+    BINDINGS = [("space", "toggle_mark", "Mark")]
+
+    def action_toggle_mark(self) -> None:
+        pane = next(a for a in self.ancestors if isinstance(a, ProjectsPane))
+        if self.cursor_node is not None:
+            pane.toggle_mark(self.cursor_node)
 
 
 class ProjectsPane(Container):
@@ -104,7 +119,7 @@ class ProjectsPane(Container):
         yield Input(placeholder=t("proj.filter_placeholder"), id="projects-filter")
         with Horizontal(id="projects-layout"):
             with Vertical(id="projects-tree-panel"):
-                yield Tree("Projects", id="project-tree")
+                yield _ProjectTree("Projects", id="project-tree")
                 yield ActionBar(id="tree-actions")
             with Vertical(id="project-detail-panel"):
                 yield Static("", id="project-detail-header")
@@ -119,6 +134,7 @@ class ProjectsPane(Container):
         self._selected_project_path: str | None = None
         self._selected_session: tuple[str, str | None] | None = None
         self._selected_session_node = None
+        self._marked: set[tuple] = set()  # node data of rows marked for bulk trash
         self._project_map: dict[str, ProjectInfo] = {}
         self._all_projects: list[ProjectInfo] = []
         self._all_orphaned_sessions = []
@@ -209,6 +225,7 @@ class ProjectsPane(Container):
         self._empty_sessions = empty_sessions or []
         self._project_costs = project_costs or {}
         self._session_counts = session_counts or {}
+        self._marked.clear()
         self._session_cache = None
         self._session_cache_gen += 1
         if self._content_search_timer is not None:
@@ -473,10 +490,8 @@ class ProjectsPane(Container):
                 except OSError:
                     size = 0
                 hint = decode_path_hint(dir_name)
-                sid_node.add_leaf(
-                    f"{hint}  [dim]({format_bytes(size)})[/]",
-                    data=("dup_copy", sid, dir_name),
-                )
+                data = ("dup_copy", sid, dir_name)
+                sid_node.add_leaf(self._marked_label(f"{hint}  [dim]({format_bytes(size)})[/]", data), data=data)
 
     def _render_tree_actions(self) -> None:
         """Render orphaned sessions action bar below tree."""
@@ -487,6 +502,8 @@ class ProjectsPane(Container):
             "status": t("proj.sort_status"),
         }
         actions = [("sort-projects", t("proj.btn_sort", mode=sort_labels[self._sort_mode]), "#555555")]
+        if self._marked:
+            actions.append(("trash-marked", t("proj.btn_trash_marked", count=len(self._marked)), "#e8890c"))
         count = len(self._orphaned_session_dirs)
         if count > 0:
             actions.append(("trash-orphaned-sessions", t("proj.btn_trash_orphaned", count=count), "#ba3c5b"))
@@ -623,7 +640,7 @@ class ProjectsPane(Container):
         cost = self._project_costs.get(p.path, 0.0)
         cost_str = f"  [green]{_fmt_cost(cost)}[/]" if cost >= 0.005 else ""
 
-        label = f"{status} {display_name}{marks_str}{session_str}{cost_str}"
+        label = self._marked_label(f"{status} {display_name}{marks_str}{session_str}{cost_str}", ("project", p.path))
         expandable = session_count > 0 or has_codex or bool(matched_sessions)
         if expandable or child_dirs:
             node = parent.add(label, data=("project", p.path), expand=bool(matched_sessions))
@@ -674,7 +691,26 @@ class ProjectsPane(Container):
             tag = "[#D97757]C[/]" if source == "claude" else "[#10A37F]X[/]"
             sub = "  [magenta](sub-agent)[/]" if source == "claude" and s.session_id in self._subagent_only else ""
             label = f"{tag} [dim]{dt}[/]  [cyan]{escape(summary)}[/]{sub}  [dim]({size_kb:.0f}KB)[/]"
-            node.add_leaf(label, data=("session", s.session_id, s.project_dir, source))
+            data = ("session", s.session_id, s.project_dir, source)
+            node.add_leaf(self._marked_label(label, data), data=data)
+
+    def _marked_label(self, label: str, data: tuple) -> str:
+        return f"[bold green]{_MARK}[/]{label}" if data in self._marked else label
+
+    def toggle_mark(self, node) -> None:
+        """Mark/unmark a session or project row for bulk trash (Space)."""
+        data = node.data
+        if not data or data[0] not in ("session", "dup_copy", "project"):
+            return
+        if data[0] == "project" and len(project_paths_for_encoded(encode_path(data[1]))) > 1:
+            return  # ambiguous: its sessions cannot be told apart from another project's
+        if data in self._marked:
+            self._marked.discard(data)
+            node.set_label(node.label[len(_MARK):])
+        else:
+            self._marked.add(data)
+            node.set_label(Text.assemble((_MARK, "bold green"), node.label))
+        self._render_tree_actions()
 
     def on_tree_node_selected(self, event: Tree.NodeSelected) -> None:
         node_data = event.node.data
@@ -901,7 +937,7 @@ class ProjectsPane(Container):
         body.update("\n".join(lines))
 
     def action_trash_session(self) -> None:
-        self._handle_action("trash-session")
+        self._handle_action("trash-marked" if self._marked else "trash-session")
 
     def action_trash_orphaned(self) -> None:
         self._handle_action("trash-orphaned-sessions")
@@ -942,6 +978,16 @@ class ProjectsPane(Container):
                 "status": "path",
             }[self._sort_mode]
             self._build_tree_from_state()
+        elif action_id == "trash-marked":
+            if not self._marked:
+                return
+            projects = sum(1 for data in self._marked if data[0] == "project")
+            self.app.push_screen(
+                ConfirmScreen(t(
+                    "proj.confirm_trash_marked", sessions=len(self._marked) - projects, projects=projects,
+                )),
+                callback=lambda ok: self._do_trash_marked() if ok else None,
+            )
         elif action_id == "trash-session":
             session = getattr(self, "_selected_session", None)
             if not session:
@@ -995,6 +1041,50 @@ class ProjectsPane(Container):
             self.app.call_from_thread(self.app.notify, t("common.trash_bulk_ok", ok=ok, fail=fail))
             self.app.call_from_thread(self.refresh_data)
         self.run_worker(_work, thread=True)
+
+    def _do_trash_marked(self) -> None:
+        marked = list(self._marked)
+
+        def _work():
+            from asm.services import backup
+            from asm.services.cleaner import trash_codex_session
+
+            # (source, project_dir, session_id); a session marked on its own and
+            # through its project is trashed once.
+            done: dict[tuple, bool] = {}
+            projects: dict[str, list[tuple]] = {}
+            for data in marked:
+                if data[0] == "project":
+                    projects[data[1]] = [
+                        (source, s.project_dir, s.session_id) for s, source in self._tagged_sessions(data[1])
+                    ]
+                    done.update(dict.fromkeys(projects[data[1]], False))
+                else:
+                    done[(data[3] if data[0] == "session" else "claude", data[2], data[1])] = False
+            for source, project_dir, session_id in done:
+                done[(source, project_dir, session_id)] = (
+                    trash_codex_session(project_dir) if source == "codex"
+                    else trash_single_session_file(project_dir, session_id)
+                )
+            ok = sum(done.values())
+            fail = len(done) - ok
+            # A marked project with no session left keeps only its config entry.
+            registered = load_claude_json().get("projects", {})
+            emptied = [path for path, mine in projects.items() if path in registered and all(done[m] for m in mine)]
+            if emptied:
+                if create_config_backup() or not backup.CLAUDE_JSON.exists():
+                    removed = sum(remove_project_from_json(path) for path in emptied)
+                    ok, fail = ok + removed, fail + len(emptied) - removed
+                else:
+                    fail += len(emptied)
+            self.app.call_from_thread(self._on_marked_trashed, ok, fail)
+        self.run_worker(_work, thread=True)
+
+    def _on_marked_trashed(self, ok: int, fail: int) -> None:
+        self.app.notify(t("common.trash_bulk_ok", ok=ok, fail=fail))
+        self._selected_session = None
+        self._render_detail_actions()
+        self.refresh_data()
 
     def _do_move_codex(self, new_cwd: str | None) -> None:
         new_cwd = (new_cwd or "").strip()

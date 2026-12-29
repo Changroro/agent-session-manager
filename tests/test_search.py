@@ -163,3 +163,26 @@ def test_session_titles_are_reused_until_the_file_changes(monkeypatch, tmp_path)
     jsonl = Path(env["projects_dir"]) / env["encoded_b"] / f"{env['other_session_id']}.jsonl"
     jsonl.write_text('{"type":"user","message":{"content":"edited prompt here"}}\n')
     assert claude_data.get_project_sessions(env["project_b"])[0].summary == "edited prompt here"
+
+
+def _compress_codex(codex_dir: Path) -> Path:
+    import zstandard
+
+    plain = next(codex_dir.rglob("rollout-*.jsonl"))
+    packed = plain.with_name(plain.name + ".zst")
+    packed.write_bytes(zstandard.ZstdCompressor().compress(plain.read_bytes()))
+    plain.unlink()
+    return packed
+
+
+def test_codex_body_search_reads_compressed_rollouts(tmp_path):
+    """Hits inside a rollout Codex compressed are found with and without ripgrep."""
+    projects_dir, codex_dir = _setup(tmp_path)
+    packed = _compress_codex(codex_dir)
+    with patch.object(models, "PROJECTS_DIR", projects_dir), \
+         patch.object(models, "CODEX_SESSIONS_DIR", codex_dir):
+        importlib.reload(search)
+        assert search.search_codex_rollout_paths("한글") == {str(packed)}
+        with patch("asm.services.search.shutil.which", return_value=None):
+            assert search.search_codex_rollout_paths("한글") == {str(packed)}
+    importlib.reload(search)

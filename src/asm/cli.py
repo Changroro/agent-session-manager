@@ -318,7 +318,7 @@ def _resolve_session_id(sid: str) -> str:
                 found.update(f.stem for f in d.glob(f"{glob.escape(sid)}*.jsonl"))
     if codex_data.is_available():
         for f in codex_data._rollout_files():
-            full = f.name[-42:-6]  # rollout-<timestamp>-<36-char id>.jsonl
+            full = codex_data.rollout_session_id(f)
             if full.startswith(sid):
                 found.add(full)
     if len(found) > 1:
@@ -770,6 +770,15 @@ def cmd_recovery(args) -> int:
 
 
 def cmd_trash(args) -> int:
+    """Trash each given session; exits 1 if any of them could not be trashed."""
+    codes = []
+    for session_id in args.session_ids:
+        args.session_id = session_id
+        codes.append(_trash_one(args))
+    return max(codes)
+
+
+def _trash_one(args) -> int:
     from asm.services import cleaner, codex_data
 
     args.session_id = _resolve_session_id(args.session_id)
@@ -974,7 +983,9 @@ def cmd_import(args) -> int:
     if args.action == "home":
         from asm.models import CODEX_DIR, CODEX_SESSIONS_DIR
 
-        count = sum(1 for _ in CODEX_SESSIONS_DIR.rglob("rollout-*.jsonl")) if CODEX_SESSIONS_DIR.is_dir() else 0
+        count = sum(
+            1 for f in CODEX_SESSIONS_DIR.rglob("rollout-*.jsonl*") if f.name.endswith((".jsonl", ".jsonl.zst"))
+        ) if CODEX_SESSIONS_DIR.is_dir() else 0
         payload = {"path": str(CODEX_DIR), "exists": CODEX_DIR.is_dir(), "sessions": count}
         if args.json:
             print(json.dumps({"codex_home": payload}, ensure_ascii=False, indent=2))
@@ -1163,8 +1174,8 @@ def add_cli_subparsers(parser: argparse.ArgumentParser) -> None:
     _common(p)
     p.set_defaults(func=cmd_recovery)
 
-    p = sub.add_parser("trash", help="trash one session by id (Claude or Codex)")
-    p.add_argument("session_id")
+    p = sub.add_parser("trash", help="trash sessions by id (Claude or Codex)")
+    p.add_argument("session_ids", nargs="+", metavar="session_id")
     p.add_argument("--project", help="Claude project path when a session id is duplicated")
     p.add_argument("--yes", action="store_true", help="skip confirmation")
     _common(p)

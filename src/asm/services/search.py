@@ -9,8 +9,8 @@ Python scan as a fallback. Hits stream out as they are found and a scan is
 killed as soon as the caller cancels it. Claude stores ``<session_id>.jsonl``
 (plus ``<session_id>/subagents/*.jsonl``) per project dir, so a hit maps to the
 session id path component; Codex stores global
-``rollout-*.jsonl`` files, identified by absolute path (matching
-``SessionDetail.project_dir`` for Codex sessions).
+``rollout-*.jsonl`` files (older ones compressed to ``.jsonl.zst``), identified
+by absolute path (matching ``SessionDetail.project_dir`` for Codex sessions).
 """
 
 from __future__ import annotations
@@ -22,7 +22,10 @@ import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
+from zstandard import ZstdError
+
 from asm.models import CODEX_SESSIONS_DIR, PROJECTS_DIR
+from asm.utils import ZST_SUFFIX, open_text
 
 
 class SearchError(RuntimeError):
@@ -60,8 +63,9 @@ def _iter_ripgrep(pattern: str, root: Path, glob: str, cancelled: Callable[[], b
     """Yield matching files as ripgrep reports them; killed early when cancelled."""
     # stderr to a file: a PIPE nobody drains can fill and stall ripgrep.
     errfile = tempfile.TemporaryFile()
+    unzip = ["--search-zip"] if glob.endswith(ZST_SUFFIX) else []
     proc = subprocess.Popen(
-        [shutil.which("rg"), "-l", "-i", "-e", pattern, "-g", glob, str(root)],
+        [shutil.which("rg"), "-l", "-i", *unzip, "-e", pattern, "-g", glob, str(root)],
         stdout=subprocess.PIPE,
         stderr=errfile,
         text=True,
@@ -93,10 +97,10 @@ def _iter_python(query: str, root: Path, glob: str, cancelled: Callable[[], bool
             if cancelled():
                 return
             try:
-                with open(f, encoding="utf-8", errors="ignore") as fh:
+                with open_text(f, errors="ignore") as fh:
                     if any(needle in normalize(line) for line in fh):
                         yield f
-            except OSError as exc:
+            except (OSError, ZstdError) as exc:
                 raise SearchError(f"cannot read search file {f}: {exc}") from exc
     except OSError as exc:
         raise SearchError(f"cannot read search root {root}: {exc}") from exc
@@ -108,7 +112,9 @@ def _iter_grep(query: str, root: Path, glob: str, cancelled: Callable[[], bool] 
     pattern = _flexible_regex(query)
     if pattern is None or not root.exists():
         return
-    if shutil.which("rg"):
+    # ripgrep decompresses through the external zstd binary; without it rg would
+    # scan the compressed bytes and silently miss every hit.
+    if shutil.which("rg") and (not glob.endswith(ZST_SUFFIX) or shutil.which("zstd")):
         yield from _iter_ripgrep(pattern, root, glob, cancelled)
     else:
         yield from _iter_python(query, root, glob, cancelled)
@@ -150,8 +156,9 @@ def iter_claude_session_ids(query: str, cancelled: Callable[[], bool] = _never) 
 
 def iter_codex_rollout_paths(query: str, cancelled: Callable[[], bool] = _never) -> Iterator[str]:
     """Absolute paths of Codex rollout files whose body contains ``query``."""
-    for f in _iter_grep(query.strip(), CODEX_SESSIONS_DIR, "rollout-*.jsonl", cancelled):
-        yield str(f)
+    for glob in ("rollout-*.jsonl", "rollout-*.jsonl" + ZST_SUFFIX):
+        for f in _iter_grep(query.strip(), CODEX_SESSIONS_DIR.resolve(), glob, cancelled):
+            yield str(f)
 
 
 def search_claude_session_ids(query: str) -> set[str]:

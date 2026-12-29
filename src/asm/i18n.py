@@ -104,6 +104,19 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "proj.sort_status": {"en": "Status", "ko": "상태"},
     "proj.btn_sort": {"en": "Sort: {mode}", "ko": "정렬: {mode}"},
     "proj.btn_trash_session": {"en": "Delete Session", "ko": "세션 삭제"},
+    "proj.btn_trash_marked": {"en": "Delete Marked ({count})", "ko": "표시 항목 삭제 ({count})"},
+    "proj.confirm_trash_marked": {
+        "en": (
+            "Delete {sessions} marked session(s) and {projects} marked project(s)?\n\n"
+            "[bold]A marked project loses all of its sessions and its config entry.[/]\n"
+            "[dim]Sessions move to trash, recoverable[/]"
+        ),
+        "ko": (
+            "표시한 세션 {sessions}개와 프로젝트 {projects}개를 삭제할까요?\n\n"
+            "[bold]표시한 프로젝트는 세션 전체와 설정 항목이 삭제됩니다.[/]\n"
+            "[dim]세션은 휴지통으로 이동되며 복구 가능합니다[/]"
+        ),
+    },
     "proj.btn_remove_config": {"en": "Remove from Config", "ko": "설정에서 제거"},
     "proj.status_found": {"en": "[green]Found[/]", "ko": "[green]존재[/]"},
     "proj.status_missing": {

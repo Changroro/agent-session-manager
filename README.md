@@ -56,7 +56,7 @@ same view filtered to **Claude** and to **Codex**:
 
 ### Unified sessions (Claude + Codex)
 - One tree: Claude projects and Codex working directories together, each session tagged **C** / **X**
-- Expand a project to preview conversations from either agent; trash individual sessions
+- Expand a project to preview conversations from either agent; trash one session, or mark several sessions and projects with `Space` and trash them together
 - **Edit instructions:** per project, view/edit/create `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.local.md` in a built-in editor (Ctrl+S to save)
 - **Move a Codex session** to another working directory (rewrites its `cwd`, which is how `codex resume --cd` associates sessions)
 - **Orphan cleanup:** detect and bulk-clean Claude sessions, file-history, debug, and task entries with no matching project
@@ -96,7 +96,7 @@ same view filtered to **Claude** and to **Codex**:
 |:---|:---|
 | `~/.claude.json` · `~/.claude/projects/` | Claude projects, costs, session JSONL |
 | `~/.claude/file-history/` · `debug/` · `tasks/` | Snapshots, debug logs, per-session task lists |
-| `~/.codex/sessions/` | Codex rollout session files |
+| `~/.codex/sessions/` | Codex rollout session files, including the older ones Codex compresses to `.jsonl.zst` |
 | `~/.asm/backups/` · `trash-log.jsonl` · `usage.db` | Backups (auto-migrated from old `~/.cc-tui`), the deletion audit log, and the usage ledger |
 
 ---
@@ -165,7 +165,7 @@ asm backup list / asm recovery list
 # Destructive — always confirms first (skip with --yes); everything goes
 # through the OS trash + recovery snapshots, same as the TUI.
 asm clean empty --dry-run         # empty | orphaned | debug | todos
-asm trash <session-id>
+asm trash <session-id> [<session-id> ...]
 asm backup create --type full     # config|full|settings|plugins|sessions|codex
 asm backup restore <path> / asm recovery restore <id>
 asm move /old/project /new/project                # move all its sessions (Claude + Codex); originals to trash

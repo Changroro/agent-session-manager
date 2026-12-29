@@ -16,7 +16,9 @@ from pathlib import Path
 
 from asm import models
 from asm.models import CLAUDE_JSON, CODEX_DIR, CODEX_SESSIONS_DIR, PROJECTS_DIR, encode_path
-from asm.utils import strict_child, validate_identifier
+from zstandard import ZstdError
+
+from asm.utils import ZST_SUFFIX, open_text, strict_child, validate_identifier
 
 logger = logging.getLogger(__name__)
 
@@ -468,8 +470,15 @@ def _title_of(turns: list[Turn]) -> str:
 
 
 def _digest(path: Path) -> str:
+    """Content digest; a rollout Codex compressed hashes the same as before."""
     digest = hashlib.sha256()
-    with path.open("rb") as fh:
+    if path.name.endswith(ZST_SUFFIX):
+        import zstandard
+
+        opener = zstandard.open
+    else:
+        opener = open
+    with opener(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
@@ -797,7 +806,7 @@ def read_codex_rollout(path: Path) -> tuple[list[Turn], str, str]:
     cwd = ""
     model = ""
     try:
-        with path.open(encoding="utf-8") as fh:
+        with open_text(path) as fh:
             for line in fh:
                 try:
                     obj = json.loads(line)
@@ -824,7 +833,7 @@ def read_codex_rollout(path: Path) -> tuple[list[Turn], str, str]:
                 if not text:
                     continue
                 turns.append(Turn(role=role, text=text, timestamp=obj.get("timestamp") or ""))
-    except OSError as exc:
+    except (OSError, ZstdError) as exc:
         raise AgentImportError(f"cannot read {path}: {exc}") from exc
     return turns, cwd, model
 
@@ -834,7 +843,10 @@ def codex_rollout_files() -> list[Path]:
     if not CODEX_SESSIONS_DIR.exists():
         return []
     try:
-        files = list(CODEX_SESSIONS_DIR.rglob("rollout-*.jsonl"))
+        files = [
+            f for f in CODEX_SESSIONS_DIR.rglob("rollout-*.jsonl*")
+            if f.name.endswith((".jsonl", ".jsonl" + ZST_SUFFIX))
+        ]
     except (OSError, PermissionError) as exc:
         raise AgentImportError(f"cannot read {CODEX_SESSIONS_DIR}: {exc}") from exc
     root = CODEX_SESSIONS_DIR.resolve()
@@ -850,7 +862,7 @@ def find_codex_rollout(session_id: str) -> Path | None:
     if not CODEX_SESSIONS_DIR.exists():
         return None
     for path in codex_rollout_files():
-        if path.name.endswith(f"-{session_id}.jsonl"):
+        if path.name.removesuffix(ZST_SUFFIX).endswith(f"-{session_id}.jsonl"):
             return path
     return None
 
@@ -892,7 +904,7 @@ def plan_sessions_to_claude(
             turns, cwd, _model = read_codex_rollout(path)
             digest = _digest(path)
             stat = path.stat()
-        except (AgentImportError, OSError) as exc:
+        except (AgentImportError, OSError, ZstdError) as exc:
             plan.skipped.append((str(path), str(exc)))
             continue
         if not turns:

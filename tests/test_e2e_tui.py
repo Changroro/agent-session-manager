@@ -107,6 +107,65 @@ def test_projects_trash_session_cancel_keeps_file(monkeypatch, tmp_path: Path):
     _run_app(body)
 
 
+def _tree_node(tree, data):
+    stack = [tree.root]
+    while stack:
+        node = stack.pop()
+        if node.data == data:
+            return node
+        stack.extend(node.children)
+    raise AssertionError(f"no tree node for {data}")
+
+
+def test_projects_space_marks_rows_and_d_trashes_them_together(monkeypatch, tmp_path: Path):
+    env = _setup_fake_claude(monkeypatch, tmp_path)
+    projects_dir = Path(env["projects_dir"])
+    alpha = projects_dir / env["encoded_a"] / f"{env['session_id']}.jsonl"
+    beta_dir = projects_dir / env["encoded_b"]
+    beta = next(beta_dir.glob("*.jsonl"))
+    keep = beta_dir / "33333333-3333-3333-3333-333333333333.jsonl"
+    keep.write_text(beta.read_text())
+
+    async def body(app, pilot):
+        await pilot.press("f2")
+        await pilot.pause()
+        pane = app.query_one("ProjectsPane")
+        tree = app.query_one("#project-tree")
+        tree.focus()
+
+        # Space on the cursor row marks it; Space again restores the row.
+        alpha_node = _tree_node(tree, ("project", env["project_a"]))
+        plain = alpha_node.label.plain
+        alpha_node.parent.expand()
+        await pilot.pause()
+        tree.move_cursor(alpha_node)
+        await pilot.press("space")
+        assert pane._marked == {("project", env["project_a"])}
+        assert alpha_node.label.plain == "● " + plain
+        await pilot.press("space")
+        assert not pane._marked and alpha_node.label.plain == plain
+        await pilot.press("space")
+
+        # A single session of another project joins the same batch.
+        pane.toggle_mark(tree.root.add_leaf("x", data=("session", beta.stem, beta_dir.name, "claude")))
+        await pilot.press("d")
+        await pilot.pause()
+        assert len(app.screen_stack) == 2, "confirm dialog must appear"
+        await pilot.press("y")
+        await pilot.pause()
+        await asyncio.sleep(0.8)
+        await pilot.pause()
+
+        assert not alpha.exists() and not beta.exists(), "every marked session is trashed"
+        assert keep.exists(), "an unmarked session of the same project stays"
+        registered = json.loads(Path(env["claude_json"]).read_text())["projects"]
+        assert env["project_a"] not in registered, "an emptied marked project leaves the config"
+        assert env["project_b"] in registered
+        assert not pane._marked
+
+    _run_app(body)
+
+
 def test_projects_export_session_markdown(monkeypatch, tmp_path: Path):
     env = _setup_fake_claude(monkeypatch, tmp_path)
 

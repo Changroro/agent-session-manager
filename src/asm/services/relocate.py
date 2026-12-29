@@ -101,8 +101,8 @@ def plan(old: str, new: str) -> RelocatePlan:
     if codex_data.is_available():
         for info in codex_data._scanned_sessions():
             rest = _under(info["cwd"] or "", old)
-            if rest is not None and Path(info["path"]).exists():
-                p.codex_sessions.append((info["id"], info["path"], new + rest))
+            if rest is not None and (stored := codex_data.rollout_on_disk(info["path"])):
+                p.codex_sessions.append((info["id"], str(stored), new + rest))
     p.claude_config_keys = [k for k in claude_data.load_claude_json().get("projects", {}) if _under(k, old) is not None]
     cfg = _codex_config()
     if cfg.exists():
