@@ -588,3 +588,15 @@ def test_cli_import_home_json(monkeypatch, capsys, tmp_path: Path):
     assert json.loads(out)["codex_home"] == {
         "path": str(home), "exists": True, "sessions": 0
     }
+
+
+def test_cli_trash_several_sessions_and_reports_a_missing_one(monkeypatch, capsys, tmp_path: Path):
+    env = _setup_fake_claude(monkeypatch, tmp_path)
+    projects_dir = Path(env["projects_dir"])
+    first = projects_dir / env["encoded_a"] / f"{env['session_id']}.jsonl"
+    second = next((projects_dir / env["encoded_b"]).glob("*.jsonl"))
+
+    code, _ = _run(monkeypatch, capsys, "trash", first.stem, "no-such-session", second.stem, "--yes")
+
+    assert code == 1  # one id was not found
+    assert not first.exists() and not second.exists()

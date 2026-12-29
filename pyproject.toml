@@ -1,6 +1,6 @@
 [project]
 name = "agent-session-manager"
-version = "0.16.1"
+version = "0.17.0"
 description = "Manage Claude Code & Codex sessions, cost, and data from your terminal"
 readme = "README.md"
 license = {text = "MIT"}
@@ -28,6 +28,7 @@ classifiers = [
 dependencies = [
     "textual>=1.0.0",
     "send2trash>=1.8.0",
+    "zstandard>=0.22",
 ]
 
 [project.optional-dependencies]

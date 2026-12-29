@@ -91,15 +91,17 @@ def _fingerprint(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _changed(known: dict, path: Path) -> tuple[float, int, str] | None:
+def _changed(known: dict, path: Path, key: str | None = None) -> tuple[float, int, str] | None:
     """Return the current file identity when it is new or changed.
+
+    ``key`` is the ledger key when it differs from the file's own path.
 
     Unchanged (mtime, size) means unchanged: hashing every file on every refresh
     re-read the whole ~/.claude + ~/.codex tree (many GB) each time asm opened.
     """
     try:
         st = path.stat()
-        prev = known.get(str(path))
+        prev = known.get(key or str(path))
         if prev is not None and prev[0] == st.st_mtime and prev[1] == st.st_size:
             return None
         fingerprint = _fingerprint(path)
@@ -279,6 +281,25 @@ def update_codex(progress: ProgressCB | None = None) -> int:
         return _update_codex(progress)
 
 
+def _stale_id(path: str, session_id: str | None) -> bool:
+    """Rows scanned before subagent rollouts were read correctly carry the
+    parent's id; the file name always holds the thread's own id."""
+    return bool(session_id and _ROLLOUT_ID.search(path) and not path.endswith(f"-{session_id}.jsonl"))
+
+
+def _merge_alias_rows(conn: sqlite3.Connection, root: Path) -> None:
+    """Fold rows keyed through a symlinked alias of the Codex home into the
+    real rollout's row; kept apart they count the same session twice."""
+    prefix = str(root) + os.sep
+    for (path,) in conn.execute("SELECT path FROM codex_sessions").fetchall():
+        real = os.path.realpath(path)
+        if path.startswith(prefix) or real == path or not real.startswith(prefix):
+            continue
+        for table in ("codex_sessions", "scanned_files"):
+            conn.execute(f"UPDATE OR IGNORE {table} SET path = ? WHERE path = ?", (real, path))
+            conn.execute(f"DELETE FROM {table} WHERE path = ?", (path,))
+
+
 def _update_codex(progress: ProgressCB | None) -> int:
     from asm.services import codex_data
 
@@ -286,15 +307,14 @@ def _update_codex(progress: ProgressCB | None) -> int:
         return 0
     conn = _connect()
     try:
+        _merge_alias_rows(conn, codex_data.CODEX_SESSIONS_DIR.resolve())
         known = _known_files(conn, "codex")
-        # Rows scanned before subagent rollouts were read correctly carry the
-        # parent's id; the file name always holds the thread's own id.
         for path, sid in conn.execute("SELECT path, session_id FROM codex_sessions"):
-            if sid and _ROLLOUT_ID.search(path) and not path.endswith(f"-{sid}.jsonl"):
+            if _stale_id(path, sid):
                 known.pop(path, None)
         todo: list[tuple[Path, tuple[float, int]]] = []
         for f in codex_data._rollout_files():
-            stamp = _changed(known, f)
+            stamp = _changed(known, f, codex_data.rollout_key(f))
             if stamp is not None:
                 todo.append((f, stamp))
         _load_rates_if_needed(len(todo))
@@ -313,19 +333,34 @@ def _update_codex(progress: ProgressCB | None) -> int:
 def _ingest_codex_file(conn: sqlite3.Connection, f: Path, stamp: tuple[float, int, str]) -> None:
     from asm.services import codex_data, pricing
 
+    # Keyed by the uncompressed path, so a rollout Codex compresses later stays
+    # the same row (and keeps its frozen cost) instead of being counted twice.
+    key = codex_data.rollout_key(f)
+    previous = conn.execute("SELECT cost, size, session_id FROM codex_sessions WHERE path = ?", (key,)).fetchone()
+    stamp_row = (key, stamp[0], stamp[1], stamp[2], "codex")
+    # Rollouts are append-only: a compressed file whose uncompressed size equals
+    # the size already recorded holds the session already parsed.
+    if (
+        previous is not None and str(f) != key and not _stale_id(key, previous[2])
+        and codex_data._zst_content_size(f) == previous[1]
+    ):
+        conn.execute(
+            "INSERT OR REPLACE INTO scanned_files(path,mtime,size,fingerprint,source) VALUES (?,?,?,?,?)",
+            stamp_row,
+        )
+        return
     info = codex_data._scan_session(f)
     if info is None:
         raise ValueError(f"rollout has no session metadata: {f}")
     usage = info["usage"]
     model = info["model"] or codex_data.UNKNOWN_MODEL
     cost = pricing.calc_openai_cost(usage, model) if usage else 0.0
-    previous = conn.execute("SELECT cost FROM codex_sessions WHERE path = ?", (str(f),)).fetchone()
     if previous is not None:
         cost = previous[0]
     conn.execute(
         "INSERT OR REPLACE INTO codex_sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
-            str(f), info["id"], info["cwd"], info["model"],
+            key, info["id"], info["cwd"], info["model"],
             info["started"], info["mtime"], info["size"],
             usage.get("input_tokens", 0), usage.get("cached_input_tokens", 0),
             usage.get("output_tokens", 0), cost,
@@ -334,7 +369,7 @@ def _ingest_codex_file(conn: sqlite3.Connection, f: Path, stamp: tuple[float, in
     )
     conn.execute(
         "INSERT OR REPLACE INTO scanned_files(path,mtime,size,fingerprint,source) VALUES (?,?,?,?,?)",
-        (str(f), stamp[0], stamp[1], stamp[2], "codex"),
+        stamp_row,
     )
 
 

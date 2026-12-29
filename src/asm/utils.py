@@ -11,6 +11,17 @@ TOP_PROJECT_CHART_ROWS = 10  # rows actually rendered in the cost chart/tables
 RECENT_DAYS_LIMIT = 14       # days kept in sessions-per-day
 SUMMARY_MAX_CHARS = 120      # session title/first-prompt truncation
 
+ZST_SUFFIX = ".zst"
+
+
+def open_text(path: Path, errors: str | None = None):
+    """Open a UTF-8 text file, decompressing ``*.zst`` on the fly."""
+    if Path(path).name.endswith(ZST_SUFFIX):
+        import zstandard
+
+        return zstandard.open(path, "rt", encoding="utf-8", errors=errors)
+    return open(path, encoding="utf-8", errors=errors)
+
 
 def strict_child(path: Path, root: Path, *, allow_symlink: bool = False) -> Path:
     candidate = Path(path)

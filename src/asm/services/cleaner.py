@@ -376,26 +376,27 @@ def list_empty_todo_entries() -> list[str]:
 
 def trash_codex_session(path: str | Path) -> bool:
     """Move a Codex rollout session file to trash (validated under CODEX_HOME)."""
-    p = Path(path)
-    if not p.exists():
+    from asm.services import codex_data
+
+    p = codex_data.rollout_on_disk(path)  # the caller's path may predate Codex compressing it
+    if p is None:
         return False
     try:
         if p.is_symlink():
             raise ValueError(f"Refusing to operate on symlink: {p}")
         resolved = p.resolve()
-        from asm.services import codex_data
 
         if resolved == codex_data.CODEX_SESSIONS_DIR.resolve() or not resolved.is_relative_to(codex_data.CODEX_SESSIONS_DIR.resolve()):
             raise ValueError(f"Path outside Codex dir: {p}")
         from asm.services.live import ensure_codex_not_live
         from asm.services.recovery import _recovery_root
 
-        session_id = resolved.name[-42:-6]  # rollout-<timestamp>-<36-char id>.jsonl
+        session_id = codex_data.rollout_session_id(resolved)
         ensure_codex_not_live([session_id], [resolved])
         snapshot_id = _snapshot_or_raise(resolved, "codex-session")
         # Drop the thread from Codex's index too (else `codex resume` lists a dead
         # entry); the rows ride along in the snapshot so a restore re-adds them.
-        conns, saved = codex_data.begin_thread_removal(session_id, resolved)
+        conns, saved = codex_data.begin_thread_removal(session_id, Path(codex_data.rollout_key(resolved)))
         try:
             if saved:
                 (_recovery_root(snapshot_id) / codex_data.THREAD_ROWS_FILE).write_text(json.dumps(saved))

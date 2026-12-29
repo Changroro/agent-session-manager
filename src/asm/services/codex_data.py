@@ -1,7 +1,8 @@
 """Service for reading OpenAI Codex CLI data (~/.codex).
 
 Codex stores every session as a global ``sessions/YYYY/MM/DD/rollout-*.jsonl``
-file (not per-project like Claude). Each rollout starts with a ``session_meta``
+file (not per-project like Claude) and later compresses older ones in place to
+``rollout-*.jsonl.zst``. Each rollout starts with a ``session_meta``
 line carrying ``cwd``/``model``/``git`` and interleaves ``response_item`` and
 ``event_msg`` lines; ``event_msg`` ``token_count`` events carry cumulative token
 usage. Aggregations read the persistent usage ledger (see services.ledger),
@@ -22,7 +23,17 @@ from asm.models import (
     SessionDetail,
     Stats,
 )
-from asm.utils import RECENT_DAYS_LIMIT, SUMMARY_MAX_CHARS, TOP_PROJECT_LIMIT, strict_child, validate_identifier
+from zstandard import ZstdError
+
+from asm.utils import (
+    RECENT_DAYS_LIMIT,
+    SUMMARY_MAX_CHARS,
+    TOP_PROJECT_LIMIT,
+    ZST_SUFFIX,
+    open_text,
+    strict_child,
+    validate_identifier,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,12 +50,62 @@ def is_available() -> bool:
     return CODEX_SESSIONS_DIR.exists()
 
 
+def rollout_key(path: str | Path) -> str:
+    """A rollout's identity: its uncompressed ``.jsonl`` path.
+
+    Codex's thread index and asm's ledger keep naming a rollout by this path
+    after Codex compresses the file to ``<name>.zst``.
+    """
+    return str(path).removesuffix(ZST_SUFFIX)
+
+
+def rollout_on_disk(path: str | Path) -> Path | None:
+    """Where the rollout is stored now (plain or compressed), or None if gone."""
+    plain = Path(rollout_key(path))
+    for candidate in (plain, plain.with_name(plain.name + ZST_SUFFIX)):
+        if candidate.exists() or candidate.is_symlink():
+            return candidate
+    return None
+
+
+def rollout_session_id(path: str | Path) -> str:
+    return Path(rollout_key(path)).name[-42:-6]  # rollout-<timestamp>-<36-char id>.jsonl
+
+
+def _zst_content_size(f: Path) -> int | None:
+    """Uncompressed size recorded in a compressed rollout's frame header."""
+    import zstandard
+
+    try:
+        with open(f, "rb") as fh:
+            size = zstandard.frame_content_size(fh.read(18))  # zstd's largest frame header
+    except (OSError, ZstdError) as exc:
+        raise CodexDataError(f"cannot read {f}: {exc}") from exc
+    return size if size >= 0 else None
+
+
+def _glob_rollouts() -> list[Path]:
+    """One path per rollout; the plain file wins if both forms exist mid-compression.
+
+    Globbed from the resolved dir: a CODEX_HOME whose ``sessions`` is a symlink
+    to the real one must name every rollout by the same path as the real home.
+    """
+    found = [
+        f for f in CODEX_SESSIONS_DIR.resolve().rglob("rollout-*.jsonl*")
+        if f.name.endswith((".jsonl", ".jsonl" + ZST_SUFFIX))
+    ]
+    by_key: dict[str, Path] = {}
+    for f in sorted(found, key=lambda f: f.name.endswith(ZST_SUFFIX)):
+        by_key.setdefault(rollout_key(f), f)
+    return list(by_key.values())
+
+
 def _rollout_files(limit: int | None = None) -> list[Path]:
     """Return rollout files from the active CODEX_HOME, newest first."""
     if not CODEX_SESSIONS_DIR.exists():
         return []
     try:
-        files = list(CODEX_SESSIONS_DIR.rglob("rollout-*.jsonl"))
+        files = _glob_rollouts()
     except (PermissionError, OSError) as exc:
         raise CodexDataError(f"cannot read {CODEX_SESSIONS_DIR}: {exc}") from exc
     root = CODEX_SESSIONS_DIR.resolve()
@@ -66,7 +127,7 @@ def total_session_count() -> int:
     if not CODEX_SESSIONS_DIR.exists():
         return 0
     try:
-        return sum(1 for _ in CODEX_SESSIONS_DIR.rglob("rollout-*.jsonl"))
+        return len(_glob_rollouts())
     except (PermissionError, OSError) as exc:
         raise CodexDataError(f"cannot read {CODEX_SESSIONS_DIR}: {exc}") from exc
 
@@ -109,7 +170,7 @@ def _scan_session(f: Path) -> dict | None:
     last_usage: dict | None = None
     model = ""
     try:
-        with open(f) as fh:
+        with open_text(f) as fh:
             for line in fh:
                 try:
                     obj = json.loads(line)
@@ -151,7 +212,7 @@ def _scan_session(f: Path) -> dict | None:
                     text = _extract_input_text(payload.get("content", []))
                     if text and not text.startswith("#") and not text.startswith("<"):
                         first_prompt = text[:SUMMARY_MAX_CHARS]
-    except (OSError, UnicodeError) as exc:
+    except (OSError, UnicodeError, ZstdError) as exc:
         raise CodexDataError(f"cannot read {f}: {exc}") from exc
     if meta is None:
         return None
@@ -165,6 +226,7 @@ def _scan_session(f: Path) -> dict | None:
         raise CodexDataError(f"unexpected token usage: {f}")
     if not isinstance(meta.get("id", f.stem), str) or not isinstance(meta.get("timestamp", ""), str):
         raise CodexDataError(f"unexpected session metadata: {f}")
+    size = _zst_content_size(f) if f.name.endswith(ZST_SUFFIX) else None
     return {
         "id": meta.get("id", f.stem),
         "cwd": meta.get("cwd", "") or "",
@@ -174,7 +236,7 @@ def _scan_session(f: Path) -> dict | None:
         "started": meta.get("timestamp", ""),
         "usage": last_usage or {},
         "path": str(f),
-        "size": _safe_size(f),
+        "size": _safe_size(f) if size is None else size,
         "mtime": _safe_mtime(f),
     }
 
@@ -197,8 +259,12 @@ def _extract_input_text(content) -> str:
 
 
 def get_projects() -> list[ProjectInfo]:
-    """Group Codex sessions by working directory into project entries."""
-    cwds = {info["cwd"] or "(unknown)" for info in _scanned_sessions()}
+    """Working directories that still have a Codex rollout on disk.
+
+    The ledger also remembers deleted rollouts (for cost history); a directory
+    with nothing left to open or trash is not listed.
+    """
+    cwds = {info["cwd"] or "(unknown)" for info in _scanned_sessions() if rollout_on_disk(info["path"])}
     result = [
         ProjectInfo(path=cwd, exists=Path(cwd).exists() if cwd != "(unknown)" else False)
         for cwd in cwds
@@ -224,9 +290,9 @@ def _detail_from_info(info: dict) -> SessionDetail:
 def get_project_sessions(cwd: str) -> list[SessionDetail]:
     """Codex sessions for ``cwd`` whose rollout file still exists on disk."""
     result = [
-        _detail_from_info(info)
+        _detail_from_info({**info, "path": str(stored)})
         for info in _scanned_sessions()
-        if info["cwd"] == cwd and Path(info["path"]).exists()
+        if info["cwd"] == cwd and (stored := rollout_on_disk(info["path"]))
     ]
     result.sort(key=lambda s: s.last_modified, reverse=True)
     return result
@@ -276,15 +342,15 @@ def get_session_messages(session_id: str, project_dir: str | None = None, limit:
     validate_identifier(session_id, "session id")
     if limit < 0:
         raise ValueError("limit must be non-negative")
-    path = Path(project_dir) if project_dir else _find_rollout(session_id)
-    if not path or not path.exists():
+    path = rollout_on_disk(project_dir) if project_dir else _find_rollout(session_id)
+    if not path:
         return []
     if path.is_symlink():
         raise CodexDataError(f"Refusing to read rollout symlink: {path}")
     strict_child(path, CODEX_SESSIONS_DIR)
     messages: list[dict] = []
     try:
-        with open(path) as fh:
+        with open_text(path) as fh:
             for line in fh:
                 try:
                     obj = json.loads(line)
@@ -305,7 +371,7 @@ def get_session_messages(session_id: str, project_dir: str | None = None, limit:
                 text = _extract_message_text(payload.get("content", []))
                 if text:
                     messages.append({"type": role, "content": text})
-    except (OSError, UnicodeError) as exc:
+    except (OSError, UnicodeError, ZstdError) as exc:
         raise CodexDataError(f"cannot read {path}: {exc}") from exc
     return messages[-limit:] if limit and len(messages) > limit else messages
 
@@ -326,7 +392,7 @@ def _extract_message_text(content) -> str:
 def _find_rollout(session_id: str) -> Path | None:
     validate_identifier(session_id, "session id")
     for f in _rollout_files():
-        if f.name.endswith(f"-{session_id}.jsonl"):
+        if rollout_key(f.name).endswith(f"-{session_id}.jsonl"):
             return f
     return None
 
@@ -479,10 +545,11 @@ def _relocate(rollout_path: str, new_cwd: str, copy: bool) -> str | None:
     from asm.services.migrate import _path_replacement
     from asm.services.recovery import create_recovery_snapshot
 
-    p = Path(rollout_path)
+    p = rollout_on_disk(rollout_path)
     new_cwd = os.path.normpath(new_cwd)
-    if not p.exists():
+    if p is None:
         return None
+    key = Path(rollout_key(p))
     # Defense-in-depth: only operate on real files under the Codex sessions dir
     # (parity with the sibling trash function), even though callers pass scanned
     # rollouts. Uses the module-level dir so it follows test/patched roots.
@@ -499,7 +566,9 @@ def _relocate(rollout_path: str, new_cwd: str, copy: bool) -> str | None:
     try:
         records = []
         # split("\n"), not splitlines(): U+2028 etc. may appear inside JSON strings.
-        for line in p.read_text(encoding="utf-8").split("\n"):
+        with open_text(p) as fh:
+            body = fh.read()
+        for line in body.split("\n"):
             if not line.strip():
                 continue
             try:
@@ -527,9 +596,9 @@ def _relocate(rollout_path: str, new_cwd: str, copy: bool) -> str | None:
             for obj in records:
                 _replace_value(obj, old_id, new_id)
                 _zero_usage(obj)
-            if not p.name.endswith(f"-{old_id}.jsonl"):
+            if not key.name.endswith(f"-{old_id}.jsonl"):
                 raise CodexDataError(f"rollout name does not end with its id: {p}")
-            target = p.with_name(p.name[: -len(f"{old_id}.jsonl")] + f"{new_id}.jsonl")
+            target = key.with_name(key.name[: -len(f"{old_id}.jsonl")] + f"{new_id}.jsonl")
         elif not changed:
             return None
         for db in _state_dbs():
@@ -539,7 +608,7 @@ def _relocate(rollout_path: str, new_cwd: str, copy: bool) -> str | None:
                 continue
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
-                "SELECT id, cwd FROM threads WHERE id = ? OR rollout_path = ?", (old_id, str(p))
+                "SELECT id, cwd FROM threads WHERE id = ? OR rollout_path = ?", (old_id, str(key))
             ).fetchall()
             for row_id, row_cwd in rows:
                 moved_cwd = _path_replacement(row_cwd, old_cwd, new_cwd)
@@ -572,7 +641,7 @@ def _relocate(rollout_path: str, new_cwd: str, copy: bool) -> str | None:
                 conn.execute("COMMIT")
         refresh()
         return new_id
-    except (OSError, CodexDataError, sqlite3.Error) as exc:
+    except (OSError, CodexDataError, sqlite3.Error, ZstdError) as exc:
         from asm.services.live import LiveSessionError
 
         logger.warning("Codex session %s failed for %s: %s", "copy" if copy else "move", rollout_path, exc)
@@ -707,8 +776,14 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        if path.name.endswith(ZST_SUFFIX):  # keep a compressed rollout compressed
+            import zstandard
+
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(zstandard.ZstdCompressor().compress(text.encode("utf-8")))
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
         os.replace(tmp, path)
     except OSError:
         try:
