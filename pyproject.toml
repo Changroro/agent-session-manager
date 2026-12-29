@@ -1,6 +1,6 @@
 [project]
 name = "agent-session-manager"
-version = "0.17.0"
+version = "0.18.0"
 description = "Manage Claude Code & Codex sessions, cost, and data from your terminal"
 readme = "README.md"
 license = {text = "MIT"}
@@ -50,7 +50,7 @@ build-backend = "hatchling.build"
 packages = ["src/asm"]
 
 [tool.hatch.build.targets.sdist]
-exclude = ["docs/", "*.cast", "fonts/"]
+exclude = ["docs/", "*.cast", "fonts/", ".claude/"]
 
 [dependency-groups]
 dev = [

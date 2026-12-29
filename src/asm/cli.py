@@ -47,6 +47,11 @@ def _result(args, payload: dict, message: str, *, error: bool = False) -> None:
         print(message, file=sys.stderr if error else sys.stdout)
 
 
+def _cancelled(args) -> int:
+    _result(args, {"error": "cancelled"}, "cancelled", error=True)
+    return 1
+
+
 def _confirm(prompt: str, assume_yes: bool) -> bool:
     if assume_yes:
         return True
@@ -135,12 +140,16 @@ def _sources(source: str) -> list[str]:
 
 def _tagged_sessions(source: str, project: str | None) -> list[tuple]:
     """(SessionDetail, source, project_path) for the requested scope."""
+    from asm.models import encode_path
     from asm.services import claude_data, codex_data
 
     rows: list[tuple] = []
     if "claude" in _sources(source):
         paths = [project] if project else [p.path for p in claude_data.get_projects()]
         for path in paths:
+            if not project and len(claude_data.project_paths_for_encoded(encode_path(path))) > 1:
+                print(f"skipped {path}: another project shares its session folder", file=sys.stderr)
+                continue
             for s in claude_data.get_project_sessions(path):
                 rows.append((s, "claude", path))
     if "codex" in _sources(source):
@@ -158,17 +167,21 @@ def _tagged_sessions(source: str, project: str | None) -> list[tuple]:
 def _prewarm_ledger() -> None:
     """Run the incremental ledger update with stderr progress (first backfill
     over a large ~/.codex takes minutes and must not look like a hang)."""
-    from asm.services import ledger
+    from asm.services import claude_data, codex_data
 
     show = sys.stderr.isatty()
+    shown = False
 
     def _progress(source: str, done: int, total: int) -> None:
+        nonlocal shown
         if show:
+            shown = True
             print(f"\r  indexing {source} history {done:,}/{total:,} (one-time)",
                   end="", file=sys.stderr, flush=True)
 
-    changed = ledger.update_claude(_progress) + ledger.update_codex(_progress)
-    if show and changed:
+    claude_data._collect_msg_usage(_progress)
+    codex_data._scanned_sessions(_progress)
+    if shown:
         print(file=sys.stderr)
 
 
@@ -416,7 +429,7 @@ def cmd_preview(args) -> int:
     if not messages and codex_data.is_available():
         messages = codex_data.get_session_messages(args.session_id, limit=args.limit)
     if not messages:
-        print(f"session not found: {args.session_id}", file=sys.stderr)
+        _result(args, {"error": f"session not found: {args.session_id}"}, f"session not found: {args.session_id}", error=True)
         return 1
     if args.json:
         _out_json(messages)
@@ -559,7 +572,7 @@ def cmd_clean(args) -> int:
             _print_clean_plan(items, "empty session(s)", args)
             return 0
         if not _confirm(f"Trash {len(items)} empty session(s)?", args.yes):
-            return 1
+            return _cancelled(args)
         ok = fail = 0
         for e in items:
             if cleaner.trash_single_session_file(e["project_dir"], e["session_id"]):
@@ -575,7 +588,7 @@ def cmd_clean(args) -> int:
             _print_clean_plan(names, "orphaned session dir(s)", args)
             return 0
         if not _confirm(f"Trash {len(names)} orphaned session dir(s)?", args.yes):
-            return 1
+            return _cancelled(args)
         ok, fail = cleaner.trash_sessions(names)
         _result(args, {"target": args.target, "trashed": ok, "failed": fail}, f"trashed {ok}, failed {fail}")
         return 0 if fail == 0 else 1
@@ -591,7 +604,7 @@ def cmd_clean(args) -> int:
             _print_clean_plan(names, label, args)
             return 0
         if not _confirm(f"Trash {len(names)} {label}?", args.yes):
-            return 1
+            return _cancelled(args)
         ok, fail = prune()
         _result(args, {"target": args.target, "trashed": ok, "failed": fail}, f"trashed {ok}, failed {fail}")
         return 0 if fail == 0 else 1
@@ -600,7 +613,8 @@ def cmd_clean(args) -> int:
 
 def _print_clean_plan(items, label: str, args) -> None:
     if args.json:
-        _out_json(items)
+        # Without --dry-run this is the "nothing to clean" result.
+        _out_json(items if args.dry_run else {"target": args.target, "trashed": 0, "failed": 0})
         return
     for it in items:
         print(it if isinstance(it, str) else f"{it['session_id']}  ({it['project_dir']})  {it.get('title', '')}")
@@ -686,7 +700,7 @@ def cmd_backup(args) -> int:
             if not _confirm(
                 f"Create {args.type} backup (~{format_bytes(total)} will be copied)?", args.yes
             ):
-                return 1
+                return _cancelled(args)
         path = getattr(backup, _BACKUP_CREATORS[args.type])()
         if path:
             _result(args, {"action": "create", "type": args.type, "path": path}, path)
@@ -700,7 +714,7 @@ def cmd_backup(args) -> int:
             _result(args, {"error": f"backup not found: {args.path}"}, f"backup not found: {args.path}", error=True)
             return 1
         if not _confirm(f"Restore {info.backup_type} backup '{info.name}'? Current data is replaced (rollback-safe)", args.yes):
-            return 1
+            return _cancelled(args)
         result = getattr(backup, _BACKUP_RESTORERS[info.backup_type])(info.path)
         ok = result[0] if isinstance(result, tuple) else result
         _result(args, {"action": "restore", "path": info.path, "restored": bool(ok)}, "restored" if ok else "restore failed", error=not ok)
@@ -712,13 +726,14 @@ def cmd_backup(args) -> int:
             _result(args, {"error": f"backup not found: {args.path}"}, f"backup not found: {args.path}", error=True)
             return 1
         if not _confirm(f"Delete backup {args.path}?", args.yes):
-            return 1
+            return _cancelled(args)
         ok = backup.delete_backup(info.path)
         _result(args, {"action": "delete", "path": info.path, "deleted": bool(ok)}, "deleted" if ok else "delete failed", error=not ok)
         return 0 if ok else 1
 
     if args.action == "export":
-        out = backup.export_backup(args.path, dest_dir=args.dest)
+        info = next((b for b in backup.list_backups() if b.path == args.path or b.name == args.path), None)
+        out = backup.export_backup(info.path if info else args.path, dest_dir=args.dest)
         _result(args, {"action": "export", "path": out} if out else {"action": "export", "error": "export failed"}, out or "export failed", error=not bool(out))
         return 0 if out else 1
 
@@ -750,16 +765,14 @@ def cmd_recovery(args) -> int:
 
     if args.action == "restore":
         if not _confirm(f"Restore snapshot {args.id}?", args.yes):
-            _result(args, {"error": "cancelled"}, "cancelled", error=True)
-            return 1
+            return _cancelled(args)
         ok, msg = recovery.restore_recovery_item(args.id, overwrite=args.overwrite)
         _result(args, {"action": "restore", "id": args.id, "restored": bool(ok), "message": msg}, msg, error=not ok)
         return 0 if ok else 1
 
     if args.action == "delete":
         if not _confirm(f"Delete snapshot {args.id}?", args.yes):
-            _result(args, {"error": "cancelled"}, "cancelled", error=True)
-            return 1
+            return _cancelled(args)
         ok = recovery.delete_recovery_item(args.id)
         _result(args, {"action": "delete", "id": args.id, "deleted": bool(ok)}, "deleted" if ok else "delete failed", error=not ok)
         return 0 if ok else 1
@@ -771,44 +784,61 @@ def cmd_recovery(args) -> int:
 
 def cmd_trash(args) -> int:
     """Trash each given session; exits 1 if any of them could not be trashed."""
-    codes = []
+    from asm.services import cleaner
+    from asm.services.live import ensure_codex_not_live, open_writers
+
+    results: list[dict] = []
+    codex: list[tuple[dict, str]] = []  # (result, rollout), trashed together below
     for session_id in args.session_ids:
-        args.session_id = session_id
-        codes.append(_trash_one(args))
-    return max(codes)
+        row: dict = {"session_id": session_id}
+        results.append(row)
+        try:
+            row["source"], row["session_id"], where = _locate_session(session_id, args.project)
+            in_dir = f" ({where})" if row["source"] == "claude" else ""
+            if not _confirm(f"Trash {row['source'].title()} session {row['session_id']}{in_dir} and its cost record?", args.yes):
+                row["error"] = "cancelled"
+            elif row["source"] == "codex":
+                codex.append((row, where))
+            else:
+                row["trashed"] = cleaner.trash_single_session_file(where, row["session_id"])
+        except (OSError, RuntimeError, ValueError) as exc:
+            row["error"] = str(exc)
+
+    writers = open_writers([Path(where) for _row, where in codex]) if codex else {}
+    ready = []
+    for row, where in codex:
+        try:
+            ensure_codex_not_live([row["session_id"]], [Path(where)], writers)
+            ready.append((row, where))
+        except OSError as exc:
+            row["error"] = str(exc)
+    for (row, _where), ok in zip(ready, cleaner.trash_codex_sessions([where for _row, where in ready])):
+        row["trashed"] = ok
+
+    if args.json:
+        _out_json(results[0] if len(results) == 1 else results)
+    else:
+        for row in results:
+            ok = row.get("trashed")
+            print(f"{row['session_id']}: {'trashed' if ok else row.get('error', 'trash failed')}",
+                  file=sys.stdout if ok else sys.stderr)
+    return 0 if all(row.get("trashed") for row in results) else 1
 
 
-def _trash_one(args) -> int:
-    from asm.services import cleaner, codex_data
+def _locate_session(session_id: str, project: str | None) -> tuple[str, str, str]:
+    """(source, full id, Claude project dir or Codex rollout path) of one trashable session."""
+    from asm.services import codex_data
+    from asm.services.live import ensure_claude_not_live
 
-    args.session_id = _resolve_session_id(args.session_id)
-    from asm.services.live import ensure_claude_not_live, ensure_codex_not_live
-
-    encoded_dir = _find_claude_project_dir(args.session_id, args.project)
+    session_id = _resolve_session_id(session_id)
+    encoded_dir = _find_claude_project_dir(session_id, project)
     if encoded_dir:
-        ensure_claude_not_live([args.session_id])
-        if not _confirm(f"Trash Claude session {args.session_id} ({encoded_dir})?", args.yes):
-            _result(args, {"error": "cancelled"}, "cancelled", error=True)
-            return 1
-        ok = cleaner.trash_single_session_file(encoded_dir, args.session_id)
-        _result(args, {"source": "claude", "session_id": args.session_id, "trashed": bool(ok)}, "trashed" if ok else "trash failed", error=not ok)
-        return 0 if ok else 1
-
-    if codex_data.is_available():
-        # Full-filename lookup, not the recent-N scan window — old sessions
-        # must stay trashable by id.
-        s = codex_data.find_session(args.session_id)
-        if s:
-            ensure_codex_not_live([args.session_id], [Path(s.project_dir)])
-            if not _confirm(f"Trash Codex session {args.session_id}?", args.yes):
-                _result(args, {"error": "cancelled"}, "cancelled", error=True)
-                return 1
-            ok = cleaner.trash_codex_session(s.project_dir)  # rollout path
-            _result(args, {"source": "codex", "session_id": args.session_id, "trashed": bool(ok)}, "trashed" if ok else "trash failed", error=not ok)
-            return 0 if ok else 1
-
-    _result(args, {"error": f"session not found: {args.session_id}"}, f"session not found: {args.session_id}", error=True)
-    return 1
+        ensure_claude_not_live([session_id])
+        return "claude", session_id, encoded_dir
+    found = codex_data.find_session(session_id) if codex_data.is_available() else None
+    if found is None:
+        raise ValueError(f"session not found: {session_id}")
+    return "codex", session_id, found.project_dir
 
 
 def cmd_move(args) -> int:
@@ -840,8 +870,7 @@ def cmd_relocate(args) -> int:
         _result(args, {**summary, "dry_run": True}, "Plan (dry run):\n" + "\n".join(lines))
         return 0
     if not _confirm("Relocate project?\n" + "\n".join(lines) + "\n(originals of moved sessions go to trash with a recovery snapshot)?", args.yes):
-        _result(args, {"error": "cancelled"}, "cancelled", error=True)
-        return 1
+        return _cancelled(args)
 
     r = relocate.apply(p)
     out = [f"moved folder; Claude {r.claude_moved}/{n_claude}, Codex {r.codex_moved}/{len(p.codex_sessions)} session(s)"]
@@ -874,7 +903,7 @@ def _move_or_copy(args, copy: bool) -> int:
     from asm.models import PROJECTS_DIR, encode_path
     from asm.services import codex_data, migrate
 
-    src, dest = os.path.normpath(args.src), os.path.normpath(args.dest)
+    src, dest = (os.path.abspath(os.path.expanduser(p)) for p in (args.src, args.dest))
     if src == dest:
         _result(args, {"error": "source and destination are the same"}, "source and destination are the same", error=True)
         return 1
@@ -913,8 +942,7 @@ def _move_or_copy(args, copy: bool) -> int:
         f"{verb} {len(claude_sel)} Claude + {len(codex_sel)} Codex session(s)\n  {src}\n  -> {dest}\n{note}?",
         args.yes,
     ):
-        _result(args, {"error": "cancelled"}, "cancelled", error=True)
-        return 1
+        return _cancelled(args)
 
     payload: dict = {"from": src, "to": dest}
     ok = True
@@ -1015,7 +1043,7 @@ def cmd_import(args) -> int:
                     print(f"  - {name}: {reason}")
             return 0
         if not _confirm(f"Import {len(plan.new)} MCP server(s) into {plan.target}?", args.yes):
-            return 1
+            return _cancelled(args)
         result = agent_import.apply_mcp(plan)
         if args.json:
             _out_json({**plan_payload, "imported": result.imported, "failed": result.failed, "backup_path": result.backup_path})
@@ -1043,9 +1071,10 @@ def cmd_import(args) -> int:
                   f"{row['turns']:>5} turns  {row['title'][:52]}")
         return 0
 
+    args.session_id = _resolve_session_id(args.session_id)
     source, path = _resolve_import_source(args.session_id)
     if not source:
-        print(f"session not found: {args.session_id}", file=sys.stderr)
+        _result(args, {"error": f"session not found: {args.session_id}"}, f"session not found: {args.session_id}", error=True)
         return 1
 
     if source == "claude":
@@ -1076,7 +1105,7 @@ def cmd_import(args) -> int:
             _out_json({"source": source, "target": target, "candidate": vars(candidate), "dry_run": True})
         return 0
     if not _confirm(f"Import this session into {target}?", args.yes):
-        return 1
+        return _cancelled(args)
 
     result = (agent_import.apply_sessions_to_codex(plan) if target == "codex"
               else agent_import.apply_sessions_to_claude(plan))
@@ -1111,13 +1140,13 @@ def add_cli_subparsers(parser: argparse.ArgumentParser) -> None:
 
     p = sub.add_parser("cost", help="cost/token usage stats")
     p.add_argument("--period", choices=["daily", "weekly", "monthly"], default="daily")
-    p.add_argument("--source", choices=["all", "claude", "codex"], default="all")
+    p.add_argument("--source", choices=["all", "claude", "codex"], default=argparse.SUPPRESS)
     p.add_argument("--limit", type=_non_negative_int, default=14, help="max period rows (default 14, 0 = all)")
     _common(p)
     p.set_defaults(func=cmd_cost)
 
     p = sub.add_parser("projects", help="list projects")
-    p.add_argument("--source", choices=["all", "claude", "codex"], default="all")
+    p.add_argument("--source", choices=["all", "claude", "codex"], default=argparse.SUPPRESS)
     _common(p)
     p.set_defaults(func=cmd_projects)
 
@@ -1127,7 +1156,7 @@ def add_cli_subparsers(parser: argparse.ArgumentParser) -> None:
     scope.add_argument("--only-title", action="store_true", help="match session titles only")
     scope.add_argument("--only-content", action="store_true", help="match conversation bodies only")
     p.add_argument("--project", help="limit to one project path")
-    p.add_argument("--source", choices=["all", "claude", "codex"], default="all")
+    p.add_argument("--source", choices=["all", "claude", "codex"], default=argparse.SUPPRESS)
     p.add_argument("--limit", type=_non_negative_int, default=50, help="max rows (default 50, 0 = all)")
     _common(p)
     p.set_defaults(func=cmd_find)
@@ -1256,24 +1285,23 @@ def add_cli_subparsers(parser: argparse.ArgumentParser) -> None:
 
 def run_cli(args) -> int:
     """Dispatch a parsed subcommand; returns the process exit code."""
-    # Validate positional combos argparse can't express.
-    if args.command == "backup" and args.action in ("list", "create") and args.path:
-        print(f"backup {args.action} does not accept a path", file=sys.stderr)
-        return 2
-    if args.command == "backup" and args.action in ("restore", "delete", "export", "import") and not args.path:
-        print(f"backup {args.action} requires a path", file=sys.stderr)
-        return 2
-    if args.command == "recovery" and args.action == "list" and args.id:
-        print("recovery list does not accept an id", file=sys.stderr)
-        return 2
-    if args.command == "recovery" and args.action in ("restore", "delete") and not args.id:
-        print(f"recovery {args.action} requires an id", file=sys.stderr)
-        return 2
-    if args.command == "import" and args.action == "session" and not args.session_id:
-        print("import session requires a session id", file=sys.stderr)
-        return 2
-    if args.command == "import" and args.action != "session" and args.session_id:
-        print(f"import {args.action} does not accept a session id", file=sys.stderr)
+    # Positional combos argparse can't express.
+    action = getattr(args, "action", None)
+    problem = ""
+    if args.command == "backup" and action in ("list", "create") and args.path:
+        problem = f"backup {action} does not accept a path"
+    elif args.command == "backup" and action in ("restore", "delete", "export", "import") and not args.path:
+        problem = f"backup {action} requires a path"
+    elif args.command == "recovery" and action == "list" and args.id:
+        problem = "recovery list does not accept an id"
+    elif args.command == "recovery" and action in ("restore", "delete") and not args.id:
+        problem = f"recovery {action} requires an id"
+    elif args.command == "import" and action == "session" and not args.session_id:
+        problem = "import session requires a session id"
+    elif args.command == "import" and action != "session" and args.session_id:
+        problem = f"import {action} does not accept a session id"
+    if problem:
+        _result(args, {"error": problem}, problem, error=True)
         return 2
     try:
         return args.func(args)

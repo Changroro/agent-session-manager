@@ -58,6 +58,19 @@ def _under(path: str, root: str) -> str | None:
     return None
 
 
+def _belongs(transcript: Path, project: str) -> bool:
+    """False when another project whose path encodes to the same dir name owns the transcript."""
+    with open(transcript, encoding="utf-8") as fh:
+        for line in fh:
+            try:
+                cwd = json.loads(line).get("cwd")
+            except (json.JSONDecodeError, AttributeError):
+                continue
+            if isinstance(cwd, str) and encode_path(cwd) == transcript.parent.name:
+                return cwd == project
+    return True
+
+
 def _codex_config() -> Path:
     from asm.services import codex_data
 
@@ -90,7 +103,7 @@ def plan(old: str, new: str) -> RelocatePlan:
         if rest is None:
             continue
         sdir = projects_dir / encode_path(proj.path)
-        ids = sorted(f.stem for f in sdir.glob("*.jsonl")) if sdir.is_dir() else []
+        ids = sorted(f.stem for f in sdir.glob("*.jsonl") if _belongs(f, proj.path)) if sdir.is_dir() else []
         target = new + rest
         tdir = projects_dir / encode_path(target)
         clash = [i for i in ids if (tdir / f"{i}.jsonl").exists() or (tdir / i).exists()]
@@ -131,7 +144,26 @@ def _ensure_nothing_live(p: RelocatePlan) -> None:
     ensure_codex_not_live([sid for sid, _r, _c in p.codex_sessions], [Path(r) for _s, r, _c in p.codex_sessions])
 
 
+def _ensure_readable(p: RelocatePlan) -> None:
+    """Fail on a malformed session now, not after the folder has moved."""
+    from asm.services import claude_data, codex_data
+
+    for old_path, _new, ids in p.claude_projects:
+        for sid in ids:
+            base = claude_data.PROJECTS_DIR / encode_path(old_path) / sid
+            for f in (base.with_name(f"{sid}.jsonl"), *base.rglob("*.jsonl")):
+                for n, line in enumerate(f.read_text(encoding="utf-8").split("\n"), 1):
+                    if line.strip():
+                        try:
+                            json.loads(line)
+                        except json.JSONDecodeError as exc:
+                            raise RelocateError(f"malformed session, nothing was changed: {f}:{n}") from exc
+    for _sid, rollout, _cwd in p.codex_sessions:
+        codex_data._scan_session(Path(rollout))
+
+
 def _atomic_write(path: Path, text: str) -> None:
+    path = path.resolve()  # keep a symlinked config a symlink
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -209,6 +241,7 @@ def apply(p: RelocatePlan) -> RelocateResult:
     from asm.services.recovery import create_recovery_snapshot
 
     _ensure_nothing_live(p)
+    _ensure_readable(p)
     if p.claude_config_keys and not backup.create_config_backup():
         raise RelocateError("could not back up ~/.claude.json; nothing was changed")
     if p.codex_config_keys and not create_recovery_snapshot(_codex_config(), "codex-config"):

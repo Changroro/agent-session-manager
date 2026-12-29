@@ -30,7 +30,6 @@ from asm.models import (
     DEBUG_DIR,
     FILE_HISTORY_DIR,
     PROJECTS_DIR,
-    SESSION_ENV_DIR,
     TASKS_DIR,
     TODOS_DIR,
     DebugEntry,
@@ -48,28 +47,6 @@ from asm.utils import validate_identifier
 
 class ClaudeDataError(RuntimeError):
     pass
-
-
-def _file_count(path: Path) -> int:
-    """Count files and directories in a path."""
-    try:
-        return sum(1 for _ in path.iterdir())
-    except (PermissionError, OSError) as exc:
-        raise ClaudeDataError(f"cannot read {path}: {exc}") from exc
-
-
-def _get_session_envs(project_path: str) -> list[str]:
-    """Find session-env directories associated with a project path."""
-    encoded = encode_path(project_path)
-    envs = []
-    if SESSION_ENV_DIR.exists():
-        try:
-            for d in SESSION_ENV_DIR.iterdir():
-                if d.is_dir() and encoded in d.name:
-                    envs.append(d.name)
-        except (PermissionError, OSError) as exc:
-            raise ClaudeDataError(f"cannot read {SESSION_ENV_DIR}: {exc}") from exc
-    return envs
 
 
 def load_claude_json() -> dict:
@@ -107,8 +84,6 @@ def get_projects() -> list[ProjectInfo]:
                 path=path_str,
                 exists=exists,
                 last_cost=config.get("lastCost"),
-                last_duration=config.get("lastDuration"),
-                session_env_dirs=_get_session_envs(path_str),
             )
         )
     registered = _build_encoded_to_paths_map()
@@ -239,117 +214,11 @@ def get_sessions() -> list[SessionInfo]:
                     dir_name=d.name,
                     actual_path=str(d),
                     size_bytes=0,  # Calculated lazily in UI
-                    file_count=_file_count(d),
-                    session_env_dirs=_find_session_envs_for_dir(d.name),
                     is_orphaned=is_orphaned,
                 )
             )
     except (PermissionError, OSError) as exc:
         raise ClaudeDataError(f"cannot read {PROJECTS_DIR}: {exc}") from exc
-    return result
-
-
-def _find_session_envs_for_dir(dir_name: str) -> list[str]:
-    """Find session-env dirs matching a project dir name."""
-    envs = []
-    if SESSION_ENV_DIR.exists():
-        try:
-            for d in SESSION_ENV_DIR.iterdir():
-                if d.is_dir() and (d.name == dir_name or d.name.startswith(dir_name + "-")):
-                    envs.append(d.name)
-        except (PermissionError, OSError) as exc:
-            raise ClaudeDataError(f"cannot read {SESSION_ENV_DIR}: {exc}") from exc
-    return envs
-
-
-def get_session_details(project_dir: str | None = None) -> list[SessionDetail]:
-    """Get detailed session info using SDK if available, fallback to JSONL parsing."""
-    try:
-        return _get_sessions_via_sdk(project_dir)
-    except _SDK_FALLBACK_EXCEPTIONS:
-        logger.debug("SDK path failed for get_session_details, falling back to JSONL", exc_info=True)
-        return _get_sessions_via_jsonl(project_dir)
-
-
-_SDK_SESSION_LIMIT = 100
-
-
-def _get_sessions_via_sdk(project_dir: str | None) -> list[SessionDetail]:
-    """Use claude-agent-sdk to list sessions."""
-    from claude_agent_sdk import list_sessions
-
-    sessions = list_sessions(directory=project_dir, limit=_SDK_SESSION_LIMIT)
-    result = []
-    for s in sessions:
-        result.append(
-            SessionDetail(
-                session_id=s.session_id,
-                summary=s.summary or "",
-                last_modified=s.last_modified or 0,
-                file_size=s.file_size or 0,
-                first_prompt=s.first_prompt or "",
-                git_branch=s.git_branch or "",
-                cwd=s.cwd or "",
-                project_dir=project_dir or "",
-            )
-        )
-    return result
-
-
-def _get_sessions_via_jsonl(project_dir: str | None) -> list[SessionDetail]:
-    """Fallback: parse JSONL session files directly."""
-    search_dirs = []
-    if project_dir:
-        p = _resolve_project_dir(project_dir)
-        if p and p.exists():
-            search_dirs.append(p)
-    else:
-        if PROJECTS_DIR.exists():
-            search_dirs = [d for d in PROJECTS_DIR.iterdir() if d.is_dir()]
-
-    result = []
-    for d in search_dirs:
-        for jsonl in d.glob("*.jsonl"):
-            try:
-                stat = jsonl.stat()
-                first_prompt = ""
-                session_id = jsonl.stem
-                # Read first user message for summary
-                with open(jsonl) as f:
-                    for line in f:
-                        try:
-                            msg = json.loads(line)
-                            if not isinstance(msg, dict):
-                                raise ClaudeDataError(f"unexpected transcript record: {jsonl}")
-                            if msg.get("type") == "user":
-                                message = msg.get("message", {})
-                                if not isinstance(message, dict):
-                                    raise ClaudeDataError(f"unexpected message shape: {jsonl}")
-                                content = message.get("content", "")
-                                if isinstance(content, str):
-                                    first_prompt = content[:SUMMARY_MAX_CHARS]
-                                elif isinstance(content, list):
-                                    for block in content:
-                                        if isinstance(block, dict) and block.get("type") == "text":
-                                            first_prompt = block.get("text", "")[:SUMMARY_MAX_CHARS]
-                                            break
-                                break
-                        except (json.JSONDecodeError, UnicodeError) as exc:
-                            raise ClaudeDataError(f"malformed transcript: {jsonl}") from exc
-                result.append(
-                    SessionDetail(
-                        session_id=session_id,
-                        summary=first_prompt,
-                        last_modified=stat.st_mtime,
-                        file_size=stat.st_size,
-                        first_prompt=first_prompt,
-                        cwd="",
-                        project_dir=d.name,
-                    )
-                )
-            except (OSError, UnicodeError) as exc:
-                raise ClaudeDataError(f"cannot read {jsonl}: {exc}") from exc
-    result.sort(key=lambda s: s.last_modified, reverse=True)
     return result
 
 
@@ -410,6 +279,8 @@ def _get_messages_via_jsonl(session_id: str, project_dir: str | None, limit: int
                 try:
                     msg = json.loads(line)
                 except (json.JSONDecodeError, UnicodeError) as exc:
+                    if not line.endswith("\n"):
+                        break  # the agent is still writing this line
                     raise ClaudeDataError(f"malformed transcript: {jsonl_path}") from exc
                 if not isinstance(msg, dict):
                     raise ClaudeDataError(f"unexpected transcript record: {jsonl_path}")
@@ -673,7 +544,7 @@ def refresh_usage_cache() -> None:
     _active_ids_cache = None
 
 
-def _collect_msg_usage() -> dict[str, dict]:
+def _collect_msg_usage(progress=None) -> dict[str, dict]:
     """Usage records from the persistent ledger (incrementally updated).
 
     Returns {message_id: {usage, model, ts_str, project_dir, cost}} — ``cost``
@@ -685,78 +556,95 @@ def _collect_msg_usage() -> dict[str, dict]:
         return _usage_scan_cache
     from asm.services import ledger
 
-    ledger.update_claude()
+    ledger.update_claude(progress)
     _usage_scan_cache = ledger.claude_records()
     return _usage_scan_cache
 
 
-def _period_key(dt, period: str) -> str:
-    from datetime import timedelta
-    # Bucket by LOCAL date (timestamps are UTC). Otherwise KST etc. mis-attribute
-    # early-morning / late-night activity to the wrong day, and disagree with the
-    # history.jsonl day counts (which use local time).
-    if dt.tzinfo is not None:
-        dt = dt.astimezone()
-    if period == "monthly":
-        return dt.strftime("%Y-%m")
-    if period == "weekly":
-        start = dt - timedelta(days=dt.weekday())  # ISO week start (Monday)
-        return start.strftime("%Y-%m-%d")
-    return dt.strftime("%Y-%m-%d")
-
-
-def _aggregate_period(msg_last: dict[str, dict], period: str) -> list[dict]:
-    from collections import defaultdict
+def _local_day(ts: str) -> str:
+    """Local YYYY-MM-DD of an ISO timestamp, "" if invalid. Local, because UTC dates put
+    early-morning activity on the wrong day and disagree with the history.jsonl day counts."""
     from datetime import datetime
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    return (dt.astimezone() if dt.tzinfo is not None else dt).strftime("%Y-%m-%d")
 
-    from asm.services.pricing import display_model as _display_model
 
-    agg: dict[str, dict[str, dict]] = defaultdict(lambda: defaultdict(lambda: {
-        "input_tokens": 0, "output_tokens": 0,
-        "cache_read_tokens": 0, "cache_create_tokens": 0,
-        "cost": 0.0, "messages": 0,
-    }))
-    for info in msg_last.values():
-        try:
-            dt = datetime.fromisoformat(info["ts_str"].replace("Z", "+00:00"))
-        except ValueError:
+def _period_of(day: str, period: str) -> str:
+    from datetime import date, timedelta
+    if period == "monthly":
+        return day[:7]
+    if period == "weekly":
+        d = date.fromisoformat(day)
+        return (d - timedelta(days=d.weekday())).isoformat()  # ISO week start (Monday)
+    return day
+
+
+def _usage_by_day(records: dict[str, dict]) -> dict[str, dict[str, dict]]:
+    """{local day: {model: totals}}; weeks and months are sums of these."""
+    from asm.services.pricing import display_model
+
+    days: dict[str, str] = {}  # per minute: converting every message's time zone takes seconds
+    names: dict[str, str] = {}
+    agg: dict[str, dict[str, dict]] = {}
+    for info in records.values():
+        ts, model, usage = info["ts_str"], info["model"], info["usage"]
+        minute = f"{ts[:16]}Z" if ts.endswith("Z") else ts
+        if minute not in days:
+            days[minute] = _local_day(minute)
+        day = days[minute]
+        if not day:
             continue
-        usage = info["usage"]
-        model = info["model"]
-        pk = _period_key(dt, period)
-        short_model = _display_model(model).removeprefix("claude-")
-        entry = agg[pk][short_model]
-        entry["input_tokens"] += usage.get("input_tokens", 0)
-        entry["output_tokens"] += usage.get("output_tokens", 0)
-        entry["cache_read_tokens"] += usage.get("cache_read_input_tokens", 0)
-        entry["cache_create_tokens"] += usage.get("cache_creation_input_tokens", 0)
-        entry["cost"] += info["cost"]
-        entry["messages"] += 1
+        if model not in names:
+            names[model] = display_model(model).removeprefix("claude-")
+        _add_usage(agg.setdefault(day, {}), names[model], {
+            "input_tokens": usage.get("input_tokens", 0),
+            "output_tokens": usage.get("output_tokens", 0),
+            "cache_read_tokens": usage.get("cache_read_input_tokens", 0),
+            "cache_create_tokens": usage.get("cache_creation_input_tokens", 0),
+            "cost": info["cost"],
+            "messages": 1,
+        })
+    return agg
 
-    result = []
-    for pk in sorted(agg.keys(), reverse=True):
-        models = agg[pk]
-        result.append({
-            "period": pk,
+
+def _add_usage(models: dict[str, dict], model: str, part: dict) -> None:
+    entry = models.setdefault(model, dict.fromkeys(part, 0))
+    for name, value in part.items():
+        entry[name] += value
+
+
+def _group_days(by_day: dict[str, dict[str, dict]], period: str) -> list[dict]:
+    agg: dict[str, dict[str, dict]] = {}
+    for day, models in by_day.items():
+        bucket = agg.setdefault(_period_of(day, period), {})
+        for model, part in models.items():
+            _add_usage(bucket, model, part)
+    return [
+        {
+            "period": key,
             "total_cost": sum(m["cost"] for m in models.values()),
             "total_input": sum(m["input_tokens"] for m in models.values()),
             "total_output": sum(m["output_tokens"] for m in models.values()),
             "total_cache": sum(m["cache_read_tokens"] for m in models.values()),
             "total_messages": sum(m["messages"] for m in models.values()),
-            "models": dict(models),
-        })
-    return result
+            "models": models,
+        }
+        for key, models in sorted(agg.items(), reverse=True)
+    ]
 
 
 def get_period_usage(period: str = "daily") -> list[dict]:
     """Token usage grouped by period ('daily' | 'weekly' | 'monthly')."""
-    return _aggregate_period(_collect_msg_usage(), period)
+    return _group_days(_usage_by_day(_collect_msg_usage()), period)
 
 
 def get_all_period_usage() -> dict[str, list[dict]]:
     """All three period groupings from a single scan (for the dashboard)."""
-    msg_last = _collect_msg_usage()
-    return {p: _aggregate_period(msg_last, p) for p in ("daily", "weekly", "monthly")}
+    by_day = _usage_by_day(_collect_msg_usage())
+    return {p: _group_days(by_day, p) for p in ("daily", "weekly", "monthly")}
 
 
 def get_usage_data() -> dict:
@@ -867,6 +755,8 @@ def get_project_sessions(project_path: str) -> list[SessionDetail]:
     for jsonl in project_dir.glob("*.jsonl"):
         try:
             stat = jsonl.stat()
+        except FileNotFoundError:
+            continue  # removed since it was listed
         except OSError as exc:
             raise ClaudeDataError(f"cannot stat {jsonl}: {exc}") from exc
         session_id = jsonl.stem
@@ -955,10 +845,10 @@ def _scan_jsonl_summary(jsonl: Path) -> tuple[str, str]:
                     continue
                 try:
                     msg = json.loads(line)
-                except (json.JSONDecodeError, UnicodeError) as exc:
-                    raise ClaudeDataError(f"malformed transcript: {jsonl}") from exc
+                except (json.JSONDecodeError, UnicodeError):
+                    continue  # one bad line costs a title at most, not the whole list
                 if not isinstance(msg, dict):
-                    raise ClaudeDataError(f"unexpected transcript record: {jsonl}")
+                    continue
                 mtype = msg.get("type")
                 if mtype == "ai-title" and not ai_title:
                     ai_title = (msg.get("aiTitle") or "")[:SUMMARY_MAX_CHARS]
@@ -1002,12 +892,6 @@ def find_duplicate_sessions() -> dict[str, list[str]]:
     except (PermissionError, OSError):
         pass
     return {sid: dirs for sid, dirs in id_to_dirs.items() if len(dirs) > 1}
-
-
-def _session_has_conversation(jsonl: Path) -> bool:
-    """True if a session file has any user/assistant message with content."""
-    has_conversation, _corrupt = _session_state(jsonl)
-    return has_conversation
 
 
 def _session_state(jsonl: Path) -> tuple[bool, bool]:

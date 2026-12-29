@@ -27,6 +27,7 @@ from asm.models import (
     SKILLS_DIR,
     BackupInfo,
 )
+from asm.services.live import ensure_no_live_claude, ensure_not_written
 from asm.utils import strict_child
 
 logger = logging.getLogger(__name__)
@@ -80,8 +81,7 @@ def _dir_size(path: Path) -> int:
 def _copytree(source: Path, destination: Path) -> None:
     if source.is_symlink():
         raise OSError(f"Backup source cannot be a symlink: {source}")
-    broken = detect_broken_symlinks(source)
-    if broken:
+    if not _SYMLINKS_ON and (broken := detect_broken_symlinks(source)):
         raise OSError(f"Broken symlink in backup source {source}: {broken[0]}")
     shutil.copytree(
         str(source),
@@ -516,6 +516,7 @@ def restore_full_backup(backup_path: str) -> bool:
     src = Path(backup_path)
     if not src.exists():
         return False
+    ensure_no_live_claude()
     old_dir = CLAUDE_DIR.with_name(".claude.restore-old")
     old_json = CLAUDE_JSON.with_name(f".{CLAUDE_JSON.name}.restore-old")
     stage_dir = CLAUDE_DIR.with_name(".claude.restoring")
@@ -573,28 +574,33 @@ def restore_full_backup(backup_path: str) -> bool:
 
 
 def _replace_dir_with_rollback(src_dir: Path, dest_dir: Path) -> None:
-    """Replace dest_dir with a copy of src_dir, rolling back on failure.
+    """Replace dest_dir with a copy of src_dir.
 
-    The live dir is renamed aside first; if the copy fails the original is
-    restored, so a mid-copy error never leaves the user with no data.
+    The copy is completed beside the live dir first, so an interrupted copy
+    leaves the live dir whole; only two renames touch it.
     """
-    temp = dest_dir.with_name(dest_dir.name + ".restoring")
-    if temp.exists():
-        shutil.rmtree(str(temp))
-    moved = False
-    if dest_dir.exists():
-        dest_dir.rename(temp)
-        moved = True
+    stage = dest_dir.with_name(dest_dir.name + ".restoring-copy")
+    old = dest_dir.with_name(dest_dir.name + ".restore-old")
+    if old.exists() and not dest_dir.exists():
+        old.rename(dest_dir)  # a previous run stopped between the two renames
+    for path in (stage, old):
+        if path.exists() or path.is_symlink():
+            _remove_path(path)
     try:
-        _copytree(src_dir, dest_dir)
-    except (OSError, shutil.Error):
-        if moved:
-            if dest_dir.exists():
-                shutil.rmtree(str(dest_dir), ignore_errors=True)
-            temp.rename(dest_dir)
-        raise
-    if moved and temp.exists():
-        shutil.rmtree(str(temp))
+        _copytree(src_dir, stage)
+        if dest_dir.exists():
+            dest_dir.rename(old)
+        try:
+            stage.rename(dest_dir)
+        except BaseException:
+            if old.exists():
+                old.rename(dest_dir)
+            raise
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+    if old.exists():
+        shutil.rmtree(old)
 
 
 def _restore_files_with_rollback(files: list[tuple[Path, Path]]) -> None:
@@ -602,6 +608,8 @@ def _restore_files_with_rollback(files: list[tuple[Path, Path]]) -> None:
     old: list[tuple[Path, Path]] = []
     installed: list[Path] = []
     try:
+        # Write through a symlinked settings file (dotfiles), don't replace the link.
+        files = [(source, destination.resolve()) for source, destination in files]
         for index, (source, destination) in enumerate(files):
             stage = destination.with_name(f".{destination.name}.restoring-{index}")
             if stage.exists() or stage.is_symlink():
@@ -666,9 +674,6 @@ def restore_plugins_backup(backup_path: str) -> tuple[bool, list[str]]:
         _validate_restore_source(src, "plugins")
         _require_safety_backup(create_plugins_backup, [PLUGINS_DIR, SKILLS_DIR])
 
-        plugins_src = src / "plugins"
-        skills_src = src / "skills"
-
         stage_root = BACKUP_BASE_DIR / ".plugins-restore-staging"
         if stage_root.exists():
             _remove_path(stage_root)
@@ -724,6 +729,7 @@ def restore_sessions_backup(backup_path: str) -> bool:
     projects_src = src / "projects"
     if not src.exists() or not projects_src.exists():
         return False
+    ensure_no_live_claude()
     record = src / "codex_session_imports.json"
     record_target = _app_data_dir() / record.name
     record_stage = record_target.with_name(f".{record_target.name}.restoring")
@@ -771,6 +777,8 @@ def restore_codex_backup(backup_path: str) -> bool:
     sessions_src = src / "sessions"
     if not src.exists() or not sessions_src.exists():
         return False
+    if CODEX_SESSIONS_DIR.exists():
+        ensure_not_written(CODEX_SESSIONS_DIR.rglob("rollout-*.jsonl"))
     stage = CODEX_SESSIONS_DIR.with_name(".sessions.restoring")
     old = CODEX_SESSIONS_DIR.with_name(".sessions.restore-old")
     stage_meta: list[tuple[Path, Path]] = []

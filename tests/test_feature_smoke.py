@@ -180,7 +180,6 @@ def _setup_fake_claude(monkeypatch, tmp_path: Path) -> dict[str, Path | str]:
     monkeypatch.setattr(backup_service, "CLAUDE_JSON", claude_json)
     monkeypatch.setattr(backup_service, "PROJECTS_DIR", projects_dir)
 
-    monkeypatch.setattr(claude_data, "SESSION_ENV_DIR", session_env_dir)
     monkeypatch.setattr(claude_data, "FILE_HISTORY_DIR", file_history_dir)
     monkeypatch.setattr(claude_data, "DEBUG_DIR", debug_dir)
     monkeypatch.setattr(claude_data, "TODOS_DIR", todos_dir)
@@ -212,7 +211,6 @@ def _setup_fake_claude(monkeypatch, tmp_path: Path) -> dict[str, Path | str]:
     monkeypatch.setattr(cleaner, "DEBUG_DIR", debug_dir)
     monkeypatch.setattr(cleaner, "TODOS_DIR", todos_dir)
     monkeypatch.setattr(cleaner, "TASKS_DIR", tasks_dir)
-    monkeypatch.setattr(cleaner, "_ALLOWED_ROOTS", (claude_dir,))
     monkeypatch.setattr(cleaner, "_TRASH_LOG", home / ".asm" / "trash-log.jsonl")
     monkeypatch.setattr(backup_service, "PLUGINS_DIR", plugins_dir)
     monkeypatch.setattr(backup_service, "SKILLS_DIR", skills_dir)

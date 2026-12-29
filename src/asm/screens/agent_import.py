@@ -5,13 +5,15 @@ from __future__ import annotations
 from pathlib import Path
 
 from textual.app import ComposeResult
-from textual.containers import Container, Vertical
+from textual.containers import Vertical
 from rich.markup import escape
+from textual.coordinate import Coordinate
 from textual.widgets import DataTable, Static
 
 from asm.i18n import t
 from asm.screens.confirm import ConfirmScreen
 from asm.services import agent_import
+from asm.widgets.pane import Pane
 
 DIRECTIONS = [
     ("mcp", "claude-to-codex"),
@@ -21,7 +23,7 @@ DIRECTIONS = [
 ]
 
 
-class AgentImportPane(Container):
+class AgentImportPane(Pane):
     BINDINGS = [
         ("1", "pick(0)", "MCP: Claude→Codex"),
         ("2", "pick(1)", "MCP: Codex→Claude"),
@@ -116,6 +118,7 @@ class AgentImportPane(Container):
 
     def _refresh_view(self) -> None:
         table = self.query_one("#import-table", DataTable)
+        cursor = table.cursor_row
         table.clear()
         for key, detail, importable, _payload in self._rows:
             label = Path(key).name if self._kind == "sessions" else key
@@ -125,7 +128,10 @@ class AgentImportPane(Container):
             else:
                 mark = "*" if key in self._selected else " "
             table.add_row(mark, escape(label), escape(detail[:60]), status)
+        table.move_cursor(row=cursor)
+        self._update_info()
 
+    def _update_info(self) -> None:
         info = self.query_one("#import-info", Static)
         if self._error:
             info.update(t("imp.error", error=self._error))
@@ -143,6 +149,9 @@ class AgentImportPane(Container):
 
     def action_pick(self, index: int) -> None:
         self._index = index
+        self._rows = []  # the old direction's rows must not be importable into the new one
+        self._selected = set()
+        self._refresh_view()
         self.refresh_data()
 
     def action_toggle(self) -> None:
@@ -153,7 +162,8 @@ class AgentImportPane(Container):
         if not importable:
             return
         self._selected.symmetric_difference_update({key})
-        self._refresh_view()
+        table.update_cell_at(Coordinate(table.cursor_row, 0), "*" if key in self._selected else " ")
+        self._update_info()
 
     def action_toggle_all(self) -> None:
         importable = {key for key, _, flag, _ in self._rows if flag}

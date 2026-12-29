@@ -3,7 +3,7 @@
 import re
 
 from textual.app import ComposeResult
-from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import DataTable, Input, Static
 
 from asm.models import decode_path_hint, encode_path
@@ -12,6 +12,7 @@ from asm.services.claude_data import get_file_history, get_project_paths, get_se
 from asm.i18n import t
 from asm.services.cleaner import trash_file_history, trash_file_histories
 from asm.widgets.action_bar import ActionBar
+from asm.widgets.pane import Pane
 
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
@@ -28,7 +29,7 @@ def _display_name(dir_name: str, encoded_to_path: dict) -> str:
     return decode_path_hint(dir_name)
 
 
-class FileHistoryPane(Container):
+class FileHistoryPane(Pane):
     """View and manage file history entries."""
 
     BINDINGS = [

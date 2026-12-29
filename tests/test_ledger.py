@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from asm.services import claude_data, codex_data, ledger, pricing
 from tests.test_codex_data import _write_rollout_real_layout
 
@@ -90,16 +92,13 @@ def test_codex_ledger_full_history_and_missing_files(monkeypatch, tmp_path: Path
     assert len(codex_data.get_project_sessions("/w/b")) == 1
 
 
-def test_unchanged_files_are_not_rehashed(monkeypatch, tmp_path: Path):
+def test_unchanged_files_are_not_reread(monkeypatch, tmp_path: Path):
     projects = tmp_path / "projects"
     monkeypatch.setattr(claude_data, "PROJECTS_DIR", projects)
     _write_claude_session(projects / "-p" / "s1.jsonl", "m1", "claude-fable-5", 10, "2026-07-01T10:00:00Z")
     ledger.update_claude()
-    hashed = []
-    real = ledger._fingerprint
-    monkeypatch.setattr(ledger, "_fingerprint", lambda p: hashed.append(p) or real(p))
+    monkeypatch.setattr(ledger, "_ingest_claude_file", lambda *a: pytest.fail("re-read an unchanged transcript"))
     assert ledger.update_claude() == 0
-    assert hashed == []  # a refresh must not re-read every transcript
 
 
 def test_non_anthropic_model_is_kept_without_crashing(monkeypatch, tmp_path: Path):
@@ -135,3 +134,23 @@ def test_subagent_rollout_keeps_its_own_id_and_stale_rows_are_rescanned(monkeypa
     assert ledger.update_codex() == 0
     codex_data.refresh()
     assert [r["id"] for r in codex_data._scanned_sessions()] == [own]
+
+
+def test_codex_session_growth_is_priced_and_earlier_usage_stays_frozen(monkeypatch, tmp_path: Path):
+    sessions = tmp_path / "sessions"
+    monkeypatch.setattr(codex_data, "CODEX_SESSIONS_DIR", sessions)
+    rate = {"in": 5.0}
+    monkeypatch.setattr(pricing, "_openai_rates_for", lambda model: (rate["in"], 0.0, 0.0))
+    f = sessions / "2026" / "06" / "01" / "rollout-2026-06-01T09-00-00-aaaa.jsonl"
+
+    def scan(tokens: int) -> float:
+        usage = {"input_tokens": tokens, "cached_input_tokens": 0, "output_tokens": 0, "total_tokens": tokens}
+        _write_rollout_real_layout(f, "aaaa", "/w/a", ["gpt-5.5"], usage)
+        with f.open("a") as fh:
+            fh.write(json.dumps({"type": "event_msg", "payload": {"type": "noop", "n": "x" * int(tokens / 1e6)}}) + "\n")
+        ledger.update_codex()
+        return round(ledger.codex_records()[0]["cost"], 2)
+
+    assert scan(1_000_000) == 5.0
+    rate["in"] = 10.0
+    assert scan(3_000_000) == 25.0  # 1M at the old rate + 2M more at the new one

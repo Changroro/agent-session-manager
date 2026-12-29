@@ -6,7 +6,7 @@ import os
 import re
 import shutil
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 IS_WINDOWS = sys.platform == "win32"
@@ -108,8 +108,6 @@ class ProjectInfo:
     path: str
     exists: bool = False
     last_cost: float | None = None
-    last_duration: float | None = None
-    session_env_dirs: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -119,8 +117,6 @@ class SessionInfo:
     dir_name: str
     actual_path: str
     size_bytes: int = 0
-    file_count: int = 0
-    session_env_dirs: list[str] = field(default_factory=list)
     is_orphaned: bool = False
 
 

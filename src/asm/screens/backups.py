@@ -2,8 +2,9 @@
 
 from datetime import datetime
 
+from rich.markup import escape
 from textual.app import ComposeResult
-from textual.containers import Container, Vertical
+from textual.containers import Vertical
 from textual.widgets import DataTable, Input, Static
 
 from asm.i18n import t
@@ -36,9 +37,10 @@ from asm.services.recovery import (
 )
 from asm.utils import format_bytes
 from asm.widgets.action_bar import ActionBar
+from asm.widgets.pane import Pane
 
 
-class BackupsPane(Container):
+class BackupsPane(Pane):
     """View, create, restore, and manage backups."""
 
     BINDINGS = [
@@ -216,6 +218,7 @@ class BackupsPane(Container):
         backups = self._filtered_backups()
         table = self.query_one("#backups-table", DataTable)
         table.clear()
+        self._selected.clear()  # the ● markers go with the rows
         self._backups = {b.name: b for b in backups}
         self._row_display = {}
         for b in backups:
@@ -264,11 +267,11 @@ class BackupsPane(Container):
                 else t("bak.recovery_status_ready")
             )
             table.add_row(
-                f"{item.name} [{format_bytes(item.size_bytes)}]",
+                escape(f"{item.name} [{format_bytes(item.size_bytes)}]"),
                 created,
                 item.category,
                 status,
-                item.original_path,
+                escape(item.original_path),
                 key=item.id,
             )
 
@@ -374,12 +377,7 @@ class BackupsPane(Container):
         elif action_id == "config-backup":
             self.run_worker(self._do_config_backup, thread=True)
         elif action_id == "full-backup":
-            self.app.push_screen(
-                ConfirmScreen(t("bak.confirm_full") + self._size_note(CLAUDE_DIR)),
-                callback=lambda ok: self.run_worker(self._do_full_backup, thread=True)
-                if ok
-                else None,
-            )
+            self._confirm_copy("bak.confirm_full", self._do_full_backup, CLAUDE_DIR)
         elif action_id == "settings-backup":
             self.app.push_screen(
                 ConfirmScreen(t("bak.confirm_settings")),
@@ -388,31 +386,11 @@ class BackupsPane(Container):
                 else None,
             )
         elif action_id == "plugins-backup":
-            self.app.push_screen(
-                ConfirmScreen(t("bak.confirm_plugins") + self._size_note(PLUGINS_DIR, SKILLS_DIR)),
-                callback=lambda ok: self.run_worker(self._do_plugins_backup, thread=True)
-                if ok
-                else None,
-            )
+            self._confirm_copy("bak.confirm_plugins", self._do_plugins_backup, PLUGINS_DIR, SKILLS_DIR)
         elif action_id == "sessions-backup":
-            self.app.push_screen(
-                ConfirmScreen(t("bak.confirm_sessions") + self._size_note(PROJECTS_DIR)),
-                callback=lambda ok: self.run_worker(self._do_sessions_backup, thread=True)
-                if ok
-                else None,
-            )
+            self._confirm_copy("bak.confirm_sessions", self._do_sessions_backup, PROJECTS_DIR)
         elif action_id == "codex-backup":
-            self.app.push_screen(
-                ConfirmScreen(t("bak.confirm_codex") + self._size_note(
-                    CODEX_SESSIONS_DIR,
-                    CODEX_DIR / "session_index.jsonl",
-                    CODEX_DIR / "history.jsonl",
-                    CODEX_DIR / "config.toml",
-                )),
-                callback=lambda ok: self.run_worker(self._do_codex_backup, thread=True)
-                if ok
-                else None,
-            )
+            self._confirm_copy("bak.confirm_codex", self._do_codex_backup, CODEX_SESSIONS_DIR, CODEX_DIR / "session_index.jsonl", CODEX_DIR / "history.jsonl", CODEX_DIR / "config.toml")
         elif action_id == "restore":
             self._click_restore()
         elif action_id == "delete":
@@ -428,9 +406,19 @@ class BackupsPane(Container):
         elif action_id == "delete-recovery":
             self._click_delete_recovery()
 
-    def _size_note(self, *paths) -> str:
-        total = sum(p.stat().st_size if p.is_file() else dir_size(p) for p in paths if p.exists())
-        return f"\n\n~{format_bytes(total)} will be copied."
+    def _confirm_copy(self, key: str, work, *paths) -> None:
+        """Ask before copying ``paths``; sizing them (thousands of files) stays off the UI thread."""
+        def _size() -> None:
+            total = sum(p.stat().st_size if p.is_file() else dir_size(p) for p in paths if p.exists())
+            self.app.call_from_thread(_ask, total)
+
+        def _ask(total: int) -> None:
+            self.app.push_screen(
+                ConfirmScreen(f"{t(key)}\n\n~{format_bytes(total)} will be copied."),
+                callback=lambda ok: self.run_worker(work, thread=True) if ok else None,
+            )
+
+        self.run_worker(_size, thread=True)
 
     # ── Create workers ───────────────────────────────────────
 

@@ -107,6 +107,10 @@ class CCTuiApp(App):
                 yield AgentImportPane()
         yield Footer()
 
+    def notify(self, message, *, markup: bool = False, **kwargs) -> None:
+        """Toasts carry paths, titles and error text, so markup is opt-in."""
+        super().notify(message, markup=markup, **kwargs)
+
     def action_tab(self, tab_id: str) -> None:
         """Switch to a specific tab by ID."""
         tabs = self.query_one("#main-tabs", TabbedContent)
@@ -174,7 +178,7 @@ class CCTuiApp(App):
         claude_data.refresh_usage_cache()
         for pane in self.query(
             "DashboardPane, ProjectsPane, FileHistoryPane, "
-            "DebugTodosPane, MigratePane, BackupsPane, ArtifactsPane"
+            "DebugTodosPane, MigratePane, BackupsPane, ArtifactsPane, AgentImportPane"
         ):
             if hasattr(pane, "refresh_data") and id(pane) in self._loaded_panes:
                 pane.refresh_data()

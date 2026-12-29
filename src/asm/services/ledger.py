@@ -16,7 +16,6 @@ Solves three problems the in-memory scan cannot:
 from __future__ import annotations
 
 import json
-import hashlib
 import logging
 import os
 import re
@@ -31,7 +30,7 @@ ProgressCB = Callable[[str, int, int], None]  # (source, done, total_new)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS scanned_files(
-    path TEXT PRIMARY KEY, mtime REAL, size INTEGER, fingerprint TEXT, source TEXT);
+    path TEXT PRIMARY KEY, mtime REAL, size INTEGER, source TEXT);
 CREATE TABLE IF NOT EXISTS claude_messages(
     msg_id TEXT PRIMARY KEY, ts TEXT, model TEXT,
     input INTEGER, output INTEGER, cache_read INTEGER, cache_create INTEGER,
@@ -65,50 +64,41 @@ def _connect() -> sqlite3.Connection:
     # Generous timeout: a one-time backfill in another asm process can hold the write lock.
     conn = sqlite3.connect(str(path), timeout=60)
     conn.executescript(_SCHEMA)
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(scanned_files)")}
-    if "fingerprint" not in columns:
-        conn.execute("ALTER TABLE scanned_files ADD COLUMN fingerprint TEXT")
     path.chmod(0o600)
     if os.name != "nt" and path.stat().st_mode & 0o777 != 0o600:
         raise OSError(f"Could not restrict usage ledger: {path}")
     return conn
 
 
-def _known_files(conn: sqlite3.Connection, source: str) -> dict[str, tuple[float, int, str | None]]:
+def _known_files(conn: sqlite3.Connection, source: str) -> dict[str, tuple[float, int]]:
     return {
-        row[0]: (row[1], row[2], row[3])
-        for row in conn.execute(
-            "SELECT path, mtime, size, fingerprint FROM scanned_files WHERE source = ?", (source,)
-        )
+        row[0]: (row[1], row[2])
+        for row in conn.execute("SELECT path, mtime, size FROM scanned_files WHERE source = ?", (source,))
     }
 
 
-def _fingerprint(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _changed(known: dict, path: Path, key: str | None = None) -> tuple[float, int, str] | None:
-    """Return the current file identity when it is new or changed.
+def _changed(known: dict, path: Path, key: str | None = None) -> tuple[float, int] | None:
+    """``(mtime, size)`` when the file is new or changed, else None.
 
     ``key`` is the ledger key when it differs from the file's own path.
-
-    Unchanged (mtime, size) means unchanged: hashing every file on every refresh
-    re-read the whole ~/.claude + ~/.codex tree (many GB) each time asm opened.
     """
     try:
         st = path.stat()
-        prev = known.get(key or str(path))
-        if prev is not None and prev[0] == st.st_mtime and prev[1] == st.st_size:
-            return None
-        fingerprint = _fingerprint(path)
-    except OSError as exc:
-        raise OSError(f"cannot fingerprint {path}: {exc}") from exc
-    stamp = (st.st_mtime, st.st_size, fingerprint)
-    return None if prev == stamp else stamp
+    except FileNotFoundError:
+        return None  # removed since it was listed
+    stamp = (st.st_mtime, st.st_size)
+    return None if known.get(key or str(path)) == stamp else stamp
+
+
+# Files the last update could not read, {path: reason}. They get no
+# scanned_files row, so every refresh retries them (a session being written
+# right now can end in half a line).
+skipped: dict[str, str] = {}
+
+
+def _skip(path: Path, exc: Exception) -> None:
+    logger.warning("Skipping unreadable session %s: %s", path, exc)
+    skipped[str(path)] = str(exc)
 
 
 def _load_rates_if_needed(new_count: int) -> None:
@@ -151,7 +141,11 @@ def _update_claude(progress: ProgressCB | None) -> int:
                     todo.append((jsonl, d.name, stamp))
         _load_rates_if_needed(len(todo))
         for i, (jsonl, project_dir, stamp) in enumerate(todo, 1):
-            _ingest_claude_file(conn, jsonl, project_dir, stamp)
+            try:
+                _ingest_claude_file(conn, jsonl, project_dir, stamp)
+                skipped.pop(str(jsonl), None)
+            except (OSError, ValueError) as exc:
+                _skip(jsonl, exc)
             if progress and (i % _PROGRESS_EVERY == 0 or i == len(todo)):
                 progress("claude", i, len(todo))
         conn.commit()
@@ -161,7 +155,7 @@ def _update_claude(progress: ProgressCB | None) -> int:
 
 
 def _ingest_claude_file(
-    conn: sqlite3.Connection, jsonl: Path, project_dir: str, stamp: tuple[float, int, str]
+    conn: sqlite3.Connection, jsonl: Path, project_dir: str, stamp: tuple[float, int]
 ) -> None:
     from asm.services.pricing import PricingDataError, calc_cost, is_billable
 
@@ -171,6 +165,8 @@ def _ingest_claude_file(
             try:
                 msg = json.loads(line)
             except (json.JSONDecodeError, UnicodeError) as exc:
+                if not line.endswith("\n"):
+                    break  # the agent is still writing this line
                 raise ValueError(f"malformed Claude transcript: {jsonl}") from exc
             if not isinstance(msg, dict):
                 raise ValueError(f"unexpected Claude transcript record: {jsonl}")
@@ -209,19 +205,24 @@ def _ingest_claude_file(
                 cost,
                 project_dir, str(jsonl),
             ))
-    frozen = {
-        row[0]: row[1]
-        for row in conn.execute("SELECT msg_id, cost FROM claude_messages WHERE file = ?", (str(jsonl),))
-    }
-    rows = [row[:7] + (frozen.get(row[0], row[7]),) + row[8:] for row in rows]
+    # By message, not by file: a moved transcript keeps its recorded cost, and a
+    # message first seen half-streamed is priced again once its tokens change.
+    priced = []
+    for row in rows:
+        old = conn.execute(
+            "SELECT model, input, output, cache_read, cache_create, cost FROM claude_messages WHERE msg_id = ?",
+            (row[0],),
+        ).fetchone()
+        priced.append(row[:7] + (old[5],) + row[8:] if old and old[:5] == row[2:7] else row)
+    rows = priced
     # A rewrite (e.g. migrate) can drop lines — replace this file's rows wholesale.
     conn.execute("DELETE FROM claude_messages WHERE file = ?", (str(jsonl),))
     conn.executemany(
         "INSERT OR REPLACE INTO claude_messages VALUES (?,?,?,?,?,?,?,?,?,?)", rows
     )
     conn.execute(
-        "INSERT OR REPLACE INTO scanned_files(path,mtime,size,fingerprint,source) VALUES (?,?,?,?,?)",
-        (str(jsonl), stamp[0], stamp[1], stamp[2], "claude"),
+        "INSERT OR REPLACE INTO scanned_files(path,mtime,size,source) VALUES (?,?,?,?)",
+        (str(jsonl), *stamp, "claude"),
     )
 
 
@@ -272,6 +273,33 @@ def store_claude_titles(rows: list[tuple[str, int, int, str, str]]) -> None:
         conn.close()
 
 
+def forget_claude(paths: list[Path], session_ids: list[str]) -> None:
+    """Drop the recorded cost of trashed transcripts (files, or directories of them).
+
+    Another project's copy of the same session is read again, since the shared
+    messages may have been recorded under the trashed file.
+    shortcut: a forked session (new id) is not re-read, so messages it shares with
+    the trashed one lose their cost; record every file per message if that matters.
+    """
+    from asm.services import claude_data
+
+    conn = _connect()
+    try:
+        with conn:
+            for path in map(str, paths):
+                inside = (path, path + os.sep, path + os.sep + "\U0010ffff")
+                conn.execute("DELETE FROM claude_messages WHERE file = ? OR (file > ? AND file < ?)", inside)
+                conn.execute("DELETE FROM scanned_files WHERE path = ? OR (path > ? AND path < ?)", inside)
+            for sid in session_ids:
+                conn.execute(
+                    "DELETE FROM scanned_files WHERE source = 'claude' AND (path LIKE ? OR path LIKE ?)",
+                    (f"%{os.sep}{sid}.jsonl", f"%{os.sep}{sid}{os.sep}%"),
+                )
+    finally:
+        conn.close()
+    claude_data.refresh_usage_cache()
+
+
 # ── Codex ────────────────────────────────────────────────────────────────
 
 
@@ -292,8 +320,10 @@ def _merge_alias_rows(conn: sqlite3.Connection, root: Path) -> None:
     real rollout's row; kept apart they count the same session twice."""
     prefix = str(root) + os.sep
     for (path,) in conn.execute("SELECT path FROM codex_sessions").fetchall():
+        if path.startswith(prefix):
+            continue
         real = os.path.realpath(path)
-        if path.startswith(prefix) or real == path or not real.startswith(prefix):
+        if real == path or not real.startswith(prefix):
             continue
         for table in ("codex_sessions", "scanned_files"):
             conn.execute(f"UPDATE OR IGNORE {table} SET path = ? WHERE path = ?", (real, path))
@@ -313,13 +343,17 @@ def _update_codex(progress: ProgressCB | None) -> int:
             if _stale_id(path, sid):
                 known.pop(path, None)
         todo: list[tuple[Path, tuple[float, int]]] = []
-        for f in codex_data._rollout_files():
-            stamp = _changed(known, f, codex_data.rollout_key(f))
+        for f in codex_data._rollout_files() + codex_data.archived_rollouts():
+            stamp = _changed(known, f, codex_data.ledger_key(f))
             if stamp is not None:
                 todo.append((f, stamp))
         _load_rates_if_needed(len(todo))
         for i, (f, stamp) in enumerate(todo, 1):
-            _ingest_codex_file(conn, f, stamp)
+            try:
+                _ingest_codex_file(conn, f, stamp)
+                skipped.pop(str(f), None)
+            except (OSError, ValueError, codex_data.CodexDataError) as exc:
+                _skip(f, exc)
             if progress and (i % _PROGRESS_EVERY == 0 or i == len(todo)):
                 progress("codex", i, len(todo))
             if i % 1000 == 0:
@@ -330,22 +364,24 @@ def _update_codex(progress: ProgressCB | None) -> int:
         conn.close()
 
 
-def _ingest_codex_file(conn: sqlite3.Connection, f: Path, stamp: tuple[float, int, str]) -> None:
+def _ingest_codex_file(conn: sqlite3.Connection, f: Path, stamp: tuple[float, int]) -> None:
     from asm.services import codex_data, pricing
 
     # Keyed by the uncompressed path, so a rollout Codex compresses later stays
     # the same row (and keeps its frozen cost) instead of being counted twice.
-    key = codex_data.rollout_key(f)
-    previous = conn.execute("SELECT cost, size, session_id FROM codex_sessions WHERE path = ?", (key,)).fetchone()
-    stamp_row = (key, stamp[0], stamp[1], stamp[2], "codex")
+    key = codex_data.ledger_key(f)
+    previous = conn.execute(
+        "SELECT cost, size, session_id, input, cached_input, output FROM codex_sessions WHERE path = ?", (key,)
+    ).fetchone()
+    stamp_row = (key, *stamp, "codex")
     # Rollouts are append-only: a compressed file whose uncompressed size equals
     # the size already recorded holds the session already parsed.
     if (
-        previous is not None and str(f) != key and not _stale_id(key, previous[2])
+        previous is not None and f.name.endswith(".zst") and not _stale_id(key, previous[2])
         and codex_data._zst_content_size(f) == previous[1]
     ):
         conn.execute(
-            "INSERT OR REPLACE INTO scanned_files(path,mtime,size,fingerprint,source) VALUES (?,?,?,?,?)",
+            "INSERT OR REPLACE INTO scanned_files(path,mtime,size,source) VALUES (?,?,?,?)",
             stamp_row,
         )
         return
@@ -354,9 +390,15 @@ def _ingest_codex_file(conn: sqlite3.Connection, f: Path, stamp: tuple[float, in
         raise ValueError(f"rollout has no session metadata: {f}")
     usage = info["usage"]
     model = info["model"] or codex_data.UNKNOWN_MODEL
-    cost = pricing.calc_openai_cost(usage, model) if usage else 0.0
-    if previous is not None:
-        cost = previous[0]
+    if previous is None:
+        cost = sum(
+            pricing.calc_openai_cost(part, name or codex_data.UNKNOWN_MODEL)
+            for name, part in info["usage_by_model"].items()
+        )
+    else:
+        # What is already recorded keeps its price; only tokens added since are priced now.
+        added = {name: max(usage.get(name, 0) - before, 0) for name, before in zip(codex_data.USAGE_FIELDS, previous[3:])}
+        cost = previous[0] + (pricing.calc_openai_cost(added, model) if any(added.values()) else 0.0)
     conn.execute(
         "INSERT OR REPLACE INTO codex_sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
@@ -368,7 +410,7 @@ def _ingest_codex_file(conn: sqlite3.Connection, f: Path, stamp: tuple[float, in
         ),
     )
     conn.execute(
-        "INSERT OR REPLACE INTO scanned_files(path,mtime,size,fingerprint,source) VALUES (?,?,?,?,?)",
+        "INSERT OR REPLACE INTO scanned_files(path,mtime,size,source) VALUES (?,?,?,?)",
         stamp_row,
     )
 
@@ -399,3 +441,18 @@ def codex_records() -> list[dict]:
         return out
     finally:
         conn.close()
+
+
+def forget_codex(rollout: Path) -> None:
+    """Drop the recorded cost of a trashed rollout."""
+    from asm.services import codex_data
+
+    key = codex_data.ledger_key(rollout)
+    conn = _connect()
+    try:
+        with conn:
+            conn.execute("DELETE FROM codex_sessions WHERE path = ?", (key,))
+            conn.execute("DELETE FROM scanned_files WHERE path = ?", (key,))
+    finally:
+        conn.close()
+    codex_data.refresh()

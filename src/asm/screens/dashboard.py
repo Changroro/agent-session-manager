@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, VerticalScroll
+from textual.containers import VerticalScroll
 from textual.widgets import DataTable, Static, TabPane, TabbedContent
 
 from asm.i18n import t
 from asm.utils import RECENT_DAYS_LIMIT, TOP_PROJECT_CHART_ROWS, TOP_PROJECT_LIMIT, format_bytes
+from asm.widgets.pane import Pane
 
 
 def _fmt_tokens(n: int) -> str:
@@ -77,7 +78,7 @@ def _merge_periods(period_lists: dict[str, list]) -> list:
     return [{"period": k, **v} for k, v in sorted(agg.items(), reverse=True)]
 
 
-class DashboardPane(Container):
+class DashboardPane(Pane):
     # Focusable so its key bindings (s / 1 / 2 / 3) work right after the tab opens
     # without the user having to click into the pane first.
     can_focus = True
@@ -189,7 +190,7 @@ class DashboardPane(Container):
         return mods
 
     def _load(self) -> None:
-        from asm.services import ledger, pricing
+        from asm.services import claude_data, codex_data, pricing
         pricing.load_live_rates()  # worker thread — network wait can't block the UI
 
         def _progress(source: str, done: int, total: int) -> None:
@@ -199,9 +200,10 @@ class DashboardPane(Container):
 
         # Pre-warm the ledger with progress — the first backfill over a large
         # ~/.codex can take minutes and must not look like a hang.
-        ledger.update_claude(_progress)
-        ledger.update_codex(_progress)
         mods = self._source_modules()
+        claude_data._collect_msg_usage(_progress)
+        if "codex" in mods:
+            codex_data._scanned_sessions(_progress)
         stats = {s: m.get_stats() for s, m in mods.items()}
         usage = {s: m.get_usage_data() for s, m in mods.items()}
         # One scan per source yields all three periods (daily/weekly/monthly).
@@ -216,11 +218,18 @@ class DashboardPane(Container):
         self._raw_stats = stats
         self._raw_usage = usage
         self._raw_periods = periods
+        if self._source != "all" and self._source not in usage:
+            self._source = "all"  # e.g. --source codex on a machine without Codex
         self._loaded = True
         self.query_one("#dash-loading", Static).display = False
         for wid in self.CONTENT_IDS:
             self.query_one(f"#{wid}").display = True
         self._render_all()
+        from asm.services import ledger
+        if ledger.skipped:
+            self.app.notify(
+                t("dash.skipped", count=len(ledger.skipped), path=next(iter(ledger.skipped))), severity="warning"
+            )
         # Take focus so 's' / '1' / '2' / '3' work without a click.
         try:
             if self.app.query_one("#main-tabs", TabbedContent).active == "tab-dashboard":

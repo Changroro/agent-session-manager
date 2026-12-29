@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import shutil
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from send2trash import send2trash
@@ -20,6 +20,9 @@ _SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
 # Retention for recovery snapshots — without this the "cleanup" tool would grow
 # ~/.asm/recovery without bound (every trash duplicates data here + OS trash).
+# Snapshots younger than _KEEP_DAYS never count as victims: a bulk trash or one
+# oversized item must not evict what it just saved.
+_KEEP_DAYS = 7
 _MAX_ITEMS = 100
 _MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB
 _DEFAULT_CLAUDE_DIR = CLAUDE_DIR
@@ -141,17 +144,20 @@ def create_recovery_snapshot(path: Path, category: str) -> str | None:
 
 
 def _prune_snapshots() -> bool:
-    """Drop oldest snapshots beyond the item-count or total-size cap."""
+    """Drop oldest snapshots beyond the item-count or total-size cap (aged ones only)."""
     try:
         base = _recovery_base()
         items = [d for d in base.iterdir() if d.is_dir() and not d.is_symlink()]
     except OSError:
         return False
     items.sort(key=lambda d: d.name)  # timestamp-prefixed → chronological
+    cutoff = f"{datetime.now() - timedelta(days=_KEEP_DAYS):%Y%m%d-%H%M%S}"
+    if not items or items[0].name >= cutoff:
+        return True
     sizes = {d: _payload_size(d) for d in items}
     total = sum(sizes.values())
     # Oldest-first removal until within both caps.
-    while items and (len(items) > _MAX_ITEMS or total > _MAX_TOTAL_BYTES):
+    while items and items[0].name < cutoff and (len(items) > _MAX_ITEMS or total > _MAX_TOTAL_BYTES):
         victim = items.pop(0)
         total -= sizes.get(victim, 0)
         try:
@@ -220,6 +226,9 @@ def restore_recovery_item(item_id: str, overwrite: bool = False) -> tuple[bool, 
         if original.exists():
             if not overwrite:
                 return False, "Original path already exists"
+            from asm.services.live import ensure_not_written
+
+            ensure_not_written([original] if original.is_file() else original.rglob("*.jsonl"))
         stage = original.with_name(f".{original.name}.recovery-staging")
         old = original.with_name(f".{original.name}.recovery-old")
         if stage.exists() or stage.is_symlink():
@@ -263,6 +272,10 @@ def restore_recovery_item(item_id: str, overwrite: bool = False) -> tuple[bool, 
                 else:
                     stage.unlink()
             raise
+        if data.get("category") == "codex-session":
+            from asm.services import codex_data
+
+            codex_data.sync_thread_cwd(original)
         rows_file = item_root / "codex_threads.json"
         if rows_file.exists():
             from asm.services import codex_data

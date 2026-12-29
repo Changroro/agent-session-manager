@@ -68,6 +68,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     },
     # ── Dashboard ──
     "dash.loading": {"en": "Loading dashboard data...", "ko": "대시보드 데이터 로딩 중..."},
+    "dash.skipped": {
+        "en": "{count} session file(s) could not be read and are not counted, e.g. {path}",
+        "ko": "읽지 못해 집계에서 빠진 세션 파일 {count}개, 예: {path}",
+    },
     "dash.scanning": {
         "en": "Indexing session history {progress} (one-time)...",
         "ko": "세션 기록 인덱싱 {progress} (최초 1회)...",
@@ -109,12 +113,12 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": (
             "Delete {sessions} marked session(s) and {projects} marked project(s)?\n\n"
             "[bold]A marked project loses all of its sessions and its config entry.[/]\n"
-            "[dim]Sessions move to trash, recoverable[/]"
+            "[dim]Sessions move to trash, recoverable. Cost records are deleted[/]"
         ),
         "ko": (
             "표시한 세션 {sessions}개와 프로젝트 {projects}개를 삭제할까요?\n\n"
             "[bold]표시한 프로젝트는 세션 전체와 설정 항목이 삭제됩니다.[/]\n"
-            "[dim]세션은 휴지통으로 이동되며 복구 가능합니다[/]"
+            "[dim]세션은 휴지통으로 이동되며 복구 가능합니다. 비용 기록도 삭제됩니다[/]"
         ),
     },
     "proj.btn_remove_config": {"en": "Remove from Config", "ko": "설정에서 제거"},
@@ -132,8 +136,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "ko": "[dim]세션이 없으므로 설정에서 제거할 수 있습니다.[/]",
     },
     "proj.confirm_trash_session": {
-        "en": "Delete this session?\n\nSession: {sid}\n\n[bold]Only this 1 session will be deleted.[/]\n[dim]Moved to trash, recoverable[/]",
-        "ko": "이 세션을 삭제하시겠습니까?\n\nSession: {sid}\n\n[bold]이 세션 1개만 삭제됩니다.[/]\n[dim]휴지통으로 이동되며 복구 가능합니다[/]",
+        "en": "Delete this session?\n\nSession: {sid}\n\n[bold]Only this 1 session will be deleted.[/]\n[dim]Moved to trash, recoverable. Cost records are deleted[/]",
+        "ko": "이 세션을 삭제하시겠습니까?\n\nSession: {sid}\n\n[bold]이 세션 1개만 삭제됩니다.[/]\n[dim]휴지통으로 이동되며 복구 가능합니다. 비용 기록도 삭제됩니다[/]",
     },
     "proj.confirm_remove_config": {
         "en": "Remove project from config?\n\nPath: {path}\n\n[dim]No sessions. Only removes from .claude.json.[/]",
@@ -143,6 +147,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "proj.trash_fail": {"en": "Delete failed", "ko": "삭제 실패"},
     "proj.config_removed": {"en": "Removed from config: {path}", "ko": "설정에서 제거됨: {path}"},
     "proj.config_fail": {"en": "Remove failed", "ko": "제거 실패"},
+    "proj.has_sessions": {"en": "This project still has sessions", "ko": "세션이 남아 있는 프로젝트입니다"},
+    "proj.more": {"en": "{count} more", "ko": "{count}개 더 보기"},
     "proj.no_dir_info": {"en": "No project directory info", "ko": "프로젝트 디렉토리 정보 없음"},
     "proj.no_messages": {"en": "[dim]No conversation messages found[/]", "ko": "[dim]대화 메시지 없음[/]"},
     "proj.resume_key_hint": {"en": "press o to resume now", "ko": "o 키로 바로 이어가기"},
@@ -157,15 +163,15 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     },
     "proj.btn_trash_orphaned": {"en": "Trash Orphaned Sessions ({count})", "ko": "Orphaned 세션 삭제 ({count})"},
     "proj.confirm_trash_orphaned": {
-        "en": "Delete all orphaned session directories?\n\n{count} dirs with no matching project.\n[dim]Moved to trash, recoverable[/]",
-        "ko": "Orphaned 세션 디렉토리를 모두 삭제?\n\n매칭 프로젝트 없는 {count}개.\n[dim]휴지통으로 이동, 복구 가능[/]",
+        "en": "Delete all orphaned session directories?\n\n{count} dirs with no matching project.\n[dim]Moved to trash, recoverable. Cost records are deleted[/]",
+        "ko": "Orphaned 세션 디렉토리를 모두 삭제?\n\n매칭 프로젝트 없는 {count}개.\n[dim]휴지통으로 이동, 복구 가능. 비용 기록도 삭제[/]",
     },
     "proj.btn_trash_empty": {"en": "Clean Empty Sessions ({count})", "ko": "빈 세션 정리 ({count})"},
     "proj.confirm_trash_empty": {
         "en": "Trash {count} empty session(s)?\n\nThese have only a title / metadata and no conversation (cannot be resumed).\n[dim]Moved to trash, recoverable[/]",
         "ko": "빈 세션 {count}개를 삭제할까요?\n\n제목/메타만 있고 대화가 없는(resume 불가) 세션입니다.\n[dim]휴지통으로 이동, 복구 가능[/]",
     },
-    "proj.btn_move_codex": {"en": "Move [m]", "ko": "이동 [m]"},
+    "proj.btn_move_codex": {"en": "Move", "ko": "이동"},
     "proj.move_codex_title": {"en": "Move Codex session", "ko": "Codex 세션 이동"},
     "proj.move_codex_label": {
         "en": "New working directory (rewrites the session's cwd):",
@@ -466,10 +472,6 @@ def set_lang(lang: str) -> None:
     """Set the current language. Falls back to 'en' if unsupported."""
     global _current_lang
     _current_lang = lang if lang in ("en", "ko") else "en"
-
-
-def get_lang() -> str:
-    return _current_lang
 
 
 def t(key: str, **kwargs) -> str:

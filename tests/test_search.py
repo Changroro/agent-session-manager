@@ -10,6 +10,18 @@ import asm.models as models
 from asm.services import search
 
 
+def _claude_ids(query, **kw):
+    return (sid for sid, _subagent in search.iter_claude_hits(query, **kw))
+
+
+def _claude_set(query):
+    return set(_claude_ids(query))
+
+
+def _codex_set(query):
+    return set(search.iter_codex_rollout_paths(query))
+
+
 def _setup(tmp_path: Path) -> tuple[Path, Path]:
     projects = tmp_path / "projects" / "-home-bch-test"
     projects.mkdir(parents=True)
@@ -39,11 +51,11 @@ def test_claude_body_search_finds_mid_conversation(tmp_path):
     with patch.object(models, "PROJECTS_DIR", projects_dir), \
          patch.object(models, "CODEX_SESSIONS_DIR", codex_dir):
         importlib.reload(search)
-        assert search.search_claude_session_ids("warp") == {"aaaa-1111"}
+        assert _claude_set("warp") == {"aaaa-1111"}
         # Korean term living only in the body is still matched.
-        assert search.search_claude_session_ids("한글 패치") == {"aaaa-1111"}
+        assert _claude_set("한글 패치") == {"aaaa-1111"}
         # Non-matching query returns nothing.
-        assert search.search_claude_session_ids("존재하지않는단어") == set()
+        assert _claude_set("존재하지않는단어") == set()
     importlib.reload(search)
 
 
@@ -53,12 +65,12 @@ def test_search_ignores_whitespace(tmp_path):
     with patch.object(models, "PROJECTS_DIR", projects_dir), \
          patch.object(models, "CODEX_SESSIONS_DIR", codex_dir):
         importlib.reload(search)
-        spaced = search.search_claude_session_ids("warp 한글")
-        unspaced = search.search_claude_session_ids("warp한글")
+        spaced = _claude_set("warp 한글")
+        unspaced = _claude_set("warp한글")
         assert spaced == unspaced == {"aaaa-1111"}
         # Same for the Python fallback (ripgrep forced off).
         with patch("asm.services.search.shutil.which", return_value=None):
-            assert search.search_claude_session_ids("warp한글") == {"aaaa-1111"}
+            assert _claude_set("warp한글") == {"aaaa-1111"}
     importlib.reload(search)
 
 
@@ -72,7 +84,7 @@ def test_codex_body_search_returns_rollout_path(tmp_path):
     with patch.object(models, "PROJECTS_DIR", projects_dir), \
          patch.object(models, "CODEX_SESSIONS_DIR", codex_dir):
         importlib.reload(search)
-        paths = search.search_codex_rollout_paths("한글")
+        paths = _codex_set("한글")
         assert len(paths) == 1
         assert Path(next(iter(paths))).name == "rollout-2026-06-26T10-00-00-cccc.jsonl"
     importlib.reload(search)
@@ -83,8 +95,8 @@ def test_blank_query_is_empty(tmp_path):
     with patch.object(models, "PROJECTS_DIR", projects_dir), \
          patch.object(models, "CODEX_SESSIONS_DIR", codex_dir):
         importlib.reload(search)
-        assert search.search_claude_session_ids("   ") == set()
-        assert search.search_codex_rollout_paths("") == set()
+        assert _claude_set("   ") == set()
+        assert _codex_set("") == set()
     importlib.reload(search)
 
 
@@ -95,8 +107,8 @@ def test_python_fallback_matches_ripgrep(tmp_path):
          patch.object(models, "CODEX_SESSIONS_DIR", codex_dir), \
          patch("asm.services.search.shutil.which", return_value=None):
         importlib.reload(search)
-        assert search.search_claude_session_ids("warp") == {"aaaa-1111"}
-        assert len(search.search_codex_rollout_paths("한글")) == 1
+        assert _claude_set("warp") == {"aaaa-1111"}
+        assert len(_codex_set("한글")) == 1
     importlib.reload(search)
 
 
@@ -108,7 +120,7 @@ def test_subagent_hit_maps_to_parent_session(tmp_path):
     with patch.object(models, "PROJECTS_DIR", projects_dir), \
          patch.object(models, "CODEX_SESSIONS_DIR", codex_dir):
         importlib.reload(search)
-        assert search.search_claude_session_ids("needle") == {"bbbb-2222"}
+        assert _claude_set("needle") == {"bbbb-2222"}
     importlib.reload(search)
 
 
@@ -120,7 +132,7 @@ def test_cancelled_scan_stops_and_kills_ripgrep(tmp_path):
          patch.object(models, "CODEX_SESSIONS_DIR", codex_dir):
         importlib.reload(search)
         got = []
-        for sid in search.iter_claude_session_ids("hit", cancelled=lambda: len(got) >= 3):
+        for sid in _claude_ids("hit", cancelled=lambda: len(got) >= 3):
             got.append(sid)
         assert len(got) == 3
     importlib.reload(search)
@@ -182,7 +194,7 @@ def test_codex_body_search_reads_compressed_rollouts(tmp_path):
     with patch.object(models, "PROJECTS_DIR", projects_dir), \
          patch.object(models, "CODEX_SESSIONS_DIR", codex_dir):
         importlib.reload(search)
-        assert search.search_codex_rollout_paths("한글") == {str(packed)}
+        assert _codex_set("한글") == {str(packed)}
         with patch("asm.services.search.shutil.which", return_value=None):
-            assert search.search_codex_rollout_paths("한글") == {str(packed)}
+            assert _codex_set("한글") == {str(packed)}
     importlib.reload(search)
